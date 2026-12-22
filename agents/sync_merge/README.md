@@ -6,7 +6,8 @@ The Sync Merge Agent generates audio from voiceover narration, aligns scene dura
 
 ### Inputs
 - Reads `content/plan.json` produced by Content Agent.
-- Reads `video_gen/clips.json` produced by Video Gen Agent (or `task.spec.video_path` if in video mode).
+- Reads `video_gen/clips.json` produced by Video Gen Agent.
+In existing-video mode the runner skips this agent.
 
 ### Primary Output File
 `sync_merge/output.json` written inside the run folder (`task.run_dir/sync_merge/output.json`).
