@@ -147,6 +147,7 @@ def complete(
     json_schema: Optional[Dict[str, Any]] = None,
     run_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
+    user_id: str = "local",
     **overrides: Any,
 ) -> LLMResponse:
     """Execute LLM call for a specific agent with retries, backup switching, and usage logging.
@@ -157,20 +158,22 @@ def complete(
         json_schema: Optional JSON schema specifying structure and required keys
         run_id: Optional execution run identifier for usage tracking
         db_path: Optional override for core database path
+        user_id: User identifier for multi-tenant settings and audit (default 'local')
         **overrides: Override configuration (provider, model, temperature, timeout_s, backup)
     """
-    config = load_agent_config()
-    defaults = config.get("defaults", {})
-    agent_cfg = config.get("agents", {}).get(agent, {})
+    from core.settings.service import get_effective_config, resolve_api_key
+
+    eff_cfg = get_effective_config(agent, user_id=user_id, db_path=db_path)
 
     # Resolve primary configuration
-    provider = overrides.get("provider", agent_cfg.get("provider", defaults.get("provider", "gemini")))
-    model = overrides.get("model", agent_cfg.get("model", defaults.get("model", "gemini-2.5-flash")))
-    temperature = overrides.get("temperature", agent_cfg.get("temperature", defaults.get("temperature", 0.7)))
-    timeout_s = overrides.get("timeout_s", agent_cfg.get("timeout_s", defaults.get("timeout_s", 30)))
+    provider = overrides.get("provider", eff_cfg.get("provider", "gemini"))
+    model = overrides.get("model", eff_cfg.get("model", "gemini-2.5-flash"))
+    temperature = overrides.get("temperature", eff_cfg.get("temperature", 0.7))
+    timeout_s = overrides.get("timeout_s", eff_cfg.get("timeout_s", 30))
 
     # Resolve backup configuration
-    backup_cfg = overrides.get("backup", agent_cfg.get("backup", defaults.get("backup", {})))
+    eff_backup = eff_cfg.get("backup", {})
+    backup_cfg = overrides.get("backup", eff_backup)
     backup_provider = backup_cfg.get("provider", provider)
     backup_model = backup_cfg.get("model", "gemini-2.5-flash-lite")
     backup_temperature = backup_cfg.get("temperature", temperature)
@@ -179,18 +182,34 @@ def complete(
     expect_json = json_schema is not None
 
     # Resolve extra config parameters (base_url, max_tokens, api_key_env, etc.)
-    base_extras = {k: v for k, v in defaults.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup")}
-    cfg_extras = {k: v for k, v in agent_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup")}
+    cfg_extras = {k: v for k, v in eff_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup", "sources")}
     override_extras = {k: v for k, v in overrides.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup")}
-    backup_extras = {k: v for k, v in backup_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup")}
+    backup_extras = {k: v for k, v in backup_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup", "sources")}
 
-    extra_kwargs = {**base_extras, **cfg_extras, **override_extras}
-    if "api_key_env" in extra_kwargs and "api_key" not in extra_kwargs:
-        env_var = extra_kwargs.pop("api_key_env")
-        api_key_val = os.getenv(env_var)
-        if api_key_val:
-            extra_kwargs["api_key"] = api_key_val
+    def _resolve_tier_keys(tier_provider: str, extras: Dict[str, Any]) -> Dict[str, Any]:
+        kw = dict(extras)
+        if "api_key" in kw:
+            return kw
+        if "api_key_env" in kw:
+            env_var = kw.pop("api_key_env")
+            val = resolve_api_key(env_var, user_id=user_id, db_path=db_path)
+            if not val and tier_provider != "fake":
+                raise LLMError(f"API key '{env_var}' is missing. Configure it in AI Settings or .env")
+            if val:
+                kw["api_key"] = val
+        elif tier_provider == "gemini":
+            val = resolve_api_key("GEMINI_API_KEY", user_id=user_id, db_path=db_path)
+            if not val:
+                raise LLMError("API key 'GEMINI_API_KEY' is missing. Configure it in AI Settings or .env")
+            kw["api_key"] = val
+        elif tier_provider == "openai_compat":
+            default_env = "ANTHROPIC_API_KEY" if ("anthropic" in str(kw.get("base_url", "")).lower()) else "OPENAI_API_KEY"
+            val = resolve_api_key(default_env, user_id=user_id, db_path=db_path)
+            if val:
+                kw["api_key"] = val
+        return kw
 
+    extra_kwargs = {**cfg_extras, **override_extras}
     start_time = time.perf_counter()
     backup_used = False
     current_provider = provider
@@ -217,12 +236,16 @@ def complete(
             current_model = backup_model
             current_temp = backup_temperature
             current_timeout = backup_timeout_s
-            extra_kwargs = {**base_extras, **backup_extras, **override_extras}
-            if "api_key_env" in extra_kwargs and "api_key" not in extra_kwargs:
-                env_var = extra_kwargs.pop("api_key_env")
-                api_key_val = os.getenv(env_var)
-                if api_key_val:
-                    extra_kwargs["api_key"] = api_key_val
+            extra_kwargs = {**backup_extras, **override_extras}
+
+        try:
+            tier_kwargs = _resolve_tier_keys(current_provider, extra_kwargs)
+        except LLMError as key_err:
+            if last_error is None:
+                last_error = key_err
+            else:
+                last_error = LLMError(f"{last_error}; {key_err}")
+            continue
 
         for attempt in range(max_retries_per_tier + 1):
             try:
@@ -234,7 +257,7 @@ def complete(
                     temperature=current_temp,
                     timeout_s=current_timeout,
                     expect_json=expect_json,
-                    **extra_kwargs,
+                    **tier_kwargs,
                 )
                 executed = True
                 break
@@ -267,6 +290,7 @@ def complete(
             run_id=run_id,
             error=err_msg,
             db_path=db_path,
+            user_id=user_id,
         )
         raise LLMError(f"LLM call failed for agent '{agent}' on both primary and backup: {err_msg}") from last_error
 
@@ -295,7 +319,7 @@ def complete(
                     temperature=0.1,
                     timeout_s=current_timeout,
                     expect_json=True,
-                    **extra_kwargs,
+                    **tier_kwargs,
                 )
                 tokens_in += rep_in
                 tokens_out += rep_out
@@ -318,6 +342,7 @@ def complete(
                     run_id=run_id,
                     error=f"JSON validation failed after repair: {final_err}",
                     db_path=db_path,
+                    user_id=user_id,
                 )
                 raise LLMError(f"JSON validation failed after repair retry: {final_err}") from final_err
 
@@ -338,6 +363,7 @@ def complete(
         run_id=run_id,
         error=None,
         db_path=db_path,
+        user_id=user_id,
     )
 
     return LLMResponse(
