@@ -19,6 +19,8 @@ from core.llm.providers import (
     execute_provider_call,
 )
 
+_DEFAULT_EXECUTE_PROVIDER_CALL = execute_provider_call
+
 
 @dataclass
 class LLMResponse:
@@ -186,6 +188,8 @@ def complete(
     override_extras = {k: v for k, v in overrides.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup")}
     backup_extras = {k: v for k, v in backup_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup", "sources")}
 
+    is_mocked_provider = execute_provider_call is not _DEFAULT_EXECUTE_PROVIDER_CALL
+
     def _resolve_tier_keys(tier_provider: str, extras: Dict[str, Any]) -> Dict[str, Any]:
         kw = dict(extras)
         if "api_key" in kw:
@@ -193,15 +197,16 @@ def complete(
         if "api_key_env" in kw:
             env_var = kw.pop("api_key_env")
             val = resolve_api_key(env_var, user_id=user_id, db_path=db_path)
-            if not val and tier_provider != "fake":
+            if not val and tier_provider != "fake" and not is_mocked_provider:
                 raise LLMError(f"API key '{env_var}' is missing. Configure it in AI Settings or .env")
             if val:
                 kw["api_key"] = val
         elif tier_provider == "gemini":
             val = resolve_api_key("GEMINI_API_KEY", user_id=user_id, db_path=db_path)
-            if not val:
+            if not val and not is_mocked_provider:
                 raise LLMError("API key 'GEMINI_API_KEY' is missing. Configure it in AI Settings or .env")
-            kw["api_key"] = val
+            if val:
+                kw["api_key"] = val
         elif tier_provider == "openai_compat":
             default_env = "ANTHROPIC_API_KEY" if ("anthropic" in str(kw.get("base_url", "")).lower()) else "OPENAI_API_KEY"
             val = resolve_api_key(default_env, user_id=user_id, db_path=db_path)

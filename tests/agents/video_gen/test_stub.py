@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,8 +17,9 @@ class TestVideoGenAgentStub(unittest.TestCase):
     def test_missing_plan_json_fails(self):
         """Missing content/plan.json must fail with a clear error naming plan.json."""
         agent = VideoGenAgent()
-        task = AgentTask(run_id="run_test", run_dir="/tmp_nonexistent_run_dir", spec=RunSpec())
-        res = agent.run(task)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            task = AgentTask(run_id="run_test", run_dir=str(Path(tmpdir) / "nonexistent_run"), spec=RunSpec())
+            res = agent.run(task)
         self.assertEqual(res.status, "failed")
         self.assertIn("plan.json", str(res.error).lower())
 
