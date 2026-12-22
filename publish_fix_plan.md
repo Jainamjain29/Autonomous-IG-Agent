@@ -1,7 +1,7 @@
 # Plan: Reliable Reel Publishing
 
 Goal: publish ONE Reel to Instagram reliably.
-Out of bounds: `flow_automator.py`, `assembly_line.py`, `agent_brain.py` are not modified.
+Out of bounds: `assembly_line.py`, `agent_brain.py` are not modified (the legacy browser scraper was later removed and replaced by `agents/video_gen` engines `ai_code` and `veo`).
 
 Status: Phases 1–3 committed (`f23a526`, `ac643ee`, `8d9c9cc`). Phase 4 implemented; Phase 5 (ngrok path for Instagram Login) implemented, awaiting review. Each phase stops for review before the next begins.
 

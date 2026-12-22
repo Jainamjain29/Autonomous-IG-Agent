@@ -18,7 +18,7 @@ This project is an **Autonomous Instagram Growth Agent**, a highly modular AI-dr
 
 ### AI & Media Generation Engines
 *   **Agent Brain:** Google Gemini (`google-generativeai`) using the `gemini-3.5-flash` model for scriptwriting, planning, and vision analysis.
-*   **Video Generation Automation:** Playwright headless browser automation (`flow_automator.py`) interacting with Google's VideoFX (Flow) UI to generate synthetic video clips.
+*   **Video Generation Engines:** Multi-agent `agents/video_gen` supporting `ai_code` (default; LLM-authored HTML animation rendered locally via Playwright), `veo` (direct Gemini REST API), `api_template` (skeleton for external APIs), and `placeholder` (tests/dry runs). The legacy VideoFX browser scraper was removed.
 *   **Voice Synthesis:** `edge-tts` for high-quality, neural text-to-speech.
 *   **Transcription:** `openai-whisper` (backed by local PyTorch CPU) for highly accurate word-level subtitles.
 *   **Video Rendering:** `imageio-ffmpeg` utilizing native FFmpeg commands and filters to merge audio/video, crop to 9:16 aspect ratio, and burn SRT subtitles.
@@ -38,11 +38,11 @@ What the agent can currently do:
 2.  **Hybrid Generation / Manual Override:**
     *   Allows users to specify custom topics, custom character descriptions, and exact custom scripts.
     *   Accepts image uploads to act as character references for consistent visual generation.
-3.  **Automated Playwright Video Sourcing:**
-    *   Drives a chromium browser to automatically visit Google's Flow platform, inject visual prompts, wait for rendering, and download the resulting .mp4 clips.
+3.  **Automated Video Sourcing (`agents/video_gen`):**
+    *   Generates scene `.mp4` clips via the configured engine (`ai_code` local Playwright HTML rendering or `veo` Gemini REST API). Legacy browser scraping of VideoFX was removed.
 4.  **End-to-End Media Assembly Line:**
     *   Synthesizes the voiceover, transcribes the voiceover to an `.srt` file, merges the video clips, and burns the subtitles onto the final `.mp4` reel.
-    *   Automatically falls back to generated FFmpeg colored dummy clips if web automation fails.
+    *   Automatically falls back to generated FFmpeg colored dummy clips in the legacy `master_loop.py` script.
 5.  **Human-in-the-Loop Review Dashboard:**
     *   Presents a robust Streamlit state-machine UI (`IDLE`, `GENERATING_PLAN`, `ASSEMBLING_VIDEO`, `PENDING_REVIEW`, `PUBLISHING`).
     *   Before posting, the system halts to allow the user to watch the generated video, review the script, and either explicitly approve or reject it.
@@ -66,16 +66,16 @@ The architecture is fully sound, but the system faces constraints inherent to ra
     *   Text-to-Video prompts (like "a boy with glasses") result in slightly different characters across scenes.
     *   **In Development:** Switching to an Image-to-Video pipeline where a single master image (Midjourney/Stable Diffusion) is animated using Runway Gen-3/Luma, or training a custom Stable Diffusion LoRA.
 *   **Video Quality Upscaling:**
-    *   **In Development:** Implementing an AI upscaler like **Real-ESRGAN** into the assembly line to enhance the 720p AI-generated clips to a crisp 1080p/4K before final stitching. Alternatively, swapping the web automator to interact with higher-end models like Kling AI or Luma Dream Machine.
+    *   **In Development:** Implementing an AI upscaler like **Real-ESRGAN** into the assembly line to enhance the 720p AI-generated clips to a crisp 1080p/4K before final stitching. Alternatively, adding higher-end API providers (Kling AI, Luma Dream Machine, Runway Gen-3) via `agents/video_gen`'s `api_template`.
 
 ---
 
 ## 5. Broken Features & Known API Limitations
 
-1.  **Fragile Web Automation (Google Flow):**
-    *   The `flow_automator.py` script relies on specific CSS selectors (`textarea`, `button:has-text('Generate')`). If Google alters the VideoFX UI, the web automation breaks. The system mitigates this by falling back to FFmpeg dummy colored clips.
-2.  **Playwright Interactive Login Blocked:**
-    *   The original plan to interactively log into Google Flow via Playwright was blocked by the background agent environment. It is currently bypassed by injecting a `cookies.json` file.
+1.  **Legacy Web Automation *(Removed)*:**
+    *   The original browser scraper targeting VideoFX relied on fragile CSS selectors and has been removed. Video generation now runs through `agents/video_gen` (`ai_code` and `veo` engines).
+2.  **Playwright Interactive Login *(Historical — Removed)*:**
+    *   The original plan to interactively log into the legacy VideoFX UI via Playwright and inject cookies was retired when the browser scraper was removed. `ai_code` renders local HTML with Playwright and needs no login or cookies.
 3.  **Windows AppLocker `grpcio` Block:**
     *   The latest Google Gemini `grpcio` dependencies triggered a Windows AppLocker policy block on `cygrpc`. This required a forced downgrade to a trusted version of `grpcio`.
 4.  **Deprecated Gemini Models:**

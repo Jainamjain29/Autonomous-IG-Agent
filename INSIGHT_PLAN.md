@@ -32,7 +32,7 @@ it can later move into a separate SaaS repo unchanged.
 | 2 | Instagram collector + snapshot scheduler | **done** |
 | 3 | Basic metrics view | **done** |
 | 4 | Performance analysis | **done** |
-| 5 | Comments collector + audience intelligence | next |
+| 5 | Comments collector + audience intelligence | **done** |
 | 6 | Recommendations | **done** |
 | 7 | Full reports + alerts | **done** |
 | 8 | YouTube adapter | |
@@ -42,7 +42,7 @@ Do not reorder or merge steps without the owner's explicit approval.
 
 ## Module rules
 
-- **Self-contained.** Everything lives in `insight/`. Never import `app`, `master_loop`, `agent_brain`, `flow_automator` or `assembly_line`; a test enforces this. Reading settings via `database.get_setting` is allowed.
+- **Self-contained.** Everything lives in `insight/`. Never import `app`, `master_loop`, `agent_brain` or `assembly_line`; a test enforces this. Reading settings via `database.get_setting` is allowed.
 - **Numbers are computed in code.** LLMs are used only for language (comment themes, recommendation wording) and never produce or alter a number.
 - **Never guess missing data.** If a metric is absent, it is stored as `value = NULL` with a `missing_reason`, and the snapshot is marked `partial` or `unavailable`. Unknown platform metrics are reported as `unmapped`, not mapped by similarity. Missed checkpoints that can't be recovered are recorded as `unavailable`, not filled with later values.
 - **Facts are kept separate from interpretation.** Store and present measured values separately from analysis or opinions about them.

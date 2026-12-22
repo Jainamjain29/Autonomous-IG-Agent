@@ -12,7 +12,7 @@ The system operates as a state-machine driven pipeline orchestrated by a local S
 1. **User (Streamlit)** triggers the pipeline in `app.py`.
 2. **`master_loop.py`** takes control, updating the SQLite state to `GENERATING_PLAN`.
 3. **`agent_brain.py`** queries Google Gemini (v3.5 Flash) with strict JSON schema instructions to generate a video plan (Topic, Script, Visual Prompts). The plan is saved to `workspace/current_video_plan.json`.
-4. State updates to `GENERATING_VISUALS`. **`flow_automator.py`** drives a headless Playwright Chromium instance to Google Flow, injects the visual prompts, and downloads the raw `.mp4` clips to the `workspace/` dir.
+4. State updates to `GENERATING_VISUALS`. *(Legacy note: the original browser-scraping VideoFX module was removed and replaced by `agents/video_gen` with selectable engines `ai_code` and `veo`. The legacy `master_loop.py` path now raises a `RuntimeError` inside its `try` block and falls back to FFmpeg dummy clips.)*
 5. State updates to `ASSEMBLING_VIDEO`. **`assembly_line.py`** generates Voiceover via `edge-tts`, transcribes the VO locally using `whisper`, and uses `imageio_ffmpeg` to crop, stitch, and burn the subtitles into `workspace/final_reel.mp4`.
 6. State updates to `PENDING_REVIEW`. The pipeline halts. The **Streamlit UI** displays the video and plan for human approval.
 7. User clicks Approve. State updates to `PUBLISHING`.
@@ -41,7 +41,7 @@ The system operates as a state-machine driven pipeline orchestrated by a local S
 ### `master_loop.py` (The Orchestrator)
 *   **Role:** Wires all modules together and manages the `workspace/` file IO.
 *   **Ngrok Integration:** To bypass Meta's requirement for a public URL when uploading videos, `serve_directory(port)` is spun up in a `threading.Thread(daemon=True)`. Ngrok tunnels to this local server, allowing Meta to download the video directly from the local machine.
-*   **Fallback Logic:** If `flow_automator.py` crashes during a scene generation, `master_loop.py` catches the exception and dynamically creates a colored dummy clip via FFmpeg so the pipeline doesn't completely fail.
+*   **Fallback Logic:** Legacy browser-based video generation was removed; `master_loop.py` raises a `RuntimeError` directing callers to `agents/video_gen` (`ai_code` or `veo`) and catches the exception to create a colored dummy clip via FFmpeg so the legacy path does not crash.
 
 ### `agent_brain.py` (The Strategist)
 *   **Role:** Interfaces with `google-generativeai`.
@@ -49,16 +49,14 @@ The system operates as a state-machine driven pipeline orchestrated by a local S
 *   **Robust JSON Parsing:** LLMs are notorious for wrapping JSON in markdown blocks (````json ... ````) or prepending conversational text. The `generate_video_plan()` function includes a robust Regex fallback (`re.search(r'\{.*\}', raw_text, re.DOTALL)`) to strip bad Unicode escapes and extract the raw JSON block safely.
 *   **Vision Capabilities:** `analyze_video_for_caption()` allows the agent to ingest a user-uploaded MP4 via the Gemini File API to generate a caption without creating new video content.
 
-### `flow_automator.py` (The Scraper)
-*   **Role:** Headless Playwright automation for Google Flow (VideoFX).
-*   **Authentication:** Requires a persistent browser context. Since interactive login is blocked, a valid session cookie must be present in `data/browser_profile`.
-*   **CSS Selector Fragility:** Relies on hardcoded selectors (`textarea`, `button:has-text('Generate')`, `button[aria-label='Download']`). **If Google updates their UI, this file will break and need immediate patching.**
-*   **Timeouts:** Video generation takes time. The `wait_for_selector` for the download button is explicitly set to `180000` ms (3 minutes).
+### Legacy Browser Scraper *(Removed)*
+*   The original headless Playwright scraper targeting VideoFX has been removed along with `setup_browser.bat`.
+*   Video generation now lives in `agents/video_gen/` with selectable engines: `ai_code` (default; LLM writes HTML animation rendered locally via Playwright), `veo` (direct Gemini REST API), `api_template` (skeleton for Runway / Luma / Kling), and `placeholder` (tests/dry runs).
 
 ### `assembly_line.py` (The Media Engine)
 *   **Role:** Handles all media synthesis and rendering.
 *   **Whisper:** Uses `whisper.load_model("base")` for fast, local CPU transcription. Generates an `.srt` file.
-*   **FFmpeg Filter Complex:** The core magic is here: `crop=ih*(9/16):ih,scale=1080:1920,subtitles={srt_file}:force_style=...`. This single command crops the raw horizontal flow video to 9:16, scales it to 1080x1920, and burns the `.srt` subtitles with custom styling.
+*   **FFmpeg Filter Complex:** The core magic is here: `crop=ih*(9/16):ih,scale=1080:1920,subtitles={srt_file}:force_style=...`. This single command crops the raw horizontal video clip to 9:16, scales it to 1080x1920, and burns the `.srt` subtitles with custom styling.
 *   **Upscaling Hack:** True AI upscaling (Real-ESRGAN) is too slow for CPU. The `upscale_video()` function uses an advanced FFmpeg filter pipeline (`hqdn3d`, `unsharp`, `lanczos` scaling) to simulate upscaling via noise reduction and sharpening.
 
 ### `ig_service.py` (The Publisher)
@@ -80,9 +78,9 @@ The system operates as a state-machine driven pipeline orchestrated by a local S
    * *The Problem:* When `master_loop.py` creates a `concat_list.txt` to merge clips, standard Windows backslashes (`\`) break FFmpeg's parser.
    * *The Fix:* Paths must explicitly have backslashes replaced with forward slashes (`safe_path = clip.replace("\\", "/")`) before writing to the concat file.
 
-3. **Playwright Authentication Bypass:**
-   * *The Problem:* Running a GUI browser to log into Google Flow manually is blocked by the background agent runner.
-   * *The Fix:* The system uses a cookie-injection bypass. Session data must be manually placed into the `data/` directory.
+3. **Playwright Authentication Bypass *(Historical — Removed)*:**
+   * *The Problem:* Running a GUI browser to log into the legacy VideoFX UI manually was blocked by the background agent runner.
+   * *Current Status:* The legacy browser scraper and cookie-injection setup were removed; `agents/video_gen` (`ai_code` renders local HTML with Playwright, and `veo` uses the Gemini REST API) requires no browser login or cookies.
 
 ---
 
@@ -98,10 +96,9 @@ Right now, `master_loop.py` blindly assigns 10 seconds of video to scenes regard
 3. Calculate the exact duration of each sentence. 
 4. Pass these durations back to `master_loop.py`, and use FFmpeg to dynamically `trim` the generated video clips to match the exact duration of the spoken sentence before concatenating them.
 
-### 2. Replacing Google Flow for Character Consistency
-Google Flow does not support API access or Image-to-Video character locking.
-**How to fix:**
-1. Rip out the Playwright logic in `flow_automator.py`.
-2. Replace it with direct API calls to **Luma AI** or **Runway Gen-3**.
-3. Modify `agent_brain.py` to generate a primary "Master Character Image" prompt. Send this to the Midjourney/Stable Diffusion API.
-4. Pass that generated Image URL + the Scene Prompt to the Luma/Runway API to ensure the exact same character is animated in every scene.
+### 2. Replacing Legacy VideoFX Scraping for Character Consistency *(Done / Superseded)*
+The legacy browser scraper did not support API access or Image-to-Video character locking and has been removed.
+**Current state:**
+1. Video generation is implemented in `agents/video_gen/` with pluggable engines (`ai_code`, `veo`, `api_template`, `placeholder`).
+2. To add Runway, Luma, or Kling later, implement the documented `api_template` skeleton in `agents/video_gen/`.
+3. A future Image-to-Video step can pass a master character image + scene prompt into those API providers.

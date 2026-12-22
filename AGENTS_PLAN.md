@@ -10,7 +10,7 @@
 The video generation pipeline is partitioned into 5 independent, single-responsibility agents:
 
 1. **`content`**: Brainstorms topics, hooks, writes voiceover narration scripts, defines scene visual prompts, captions, and hashtags. Outputs `content/plan.json`.
-2. **`video_gen`**: Generates individual raw video clips for each planned scene using text-to-video or image-to-video models. Outputs `video_gen/clips.json`.
+2. **`video_gen`**: Generates individual raw video clips for each planned scene via selectable engines (`ai_code` default using LLM-authored HTML animations rendered locally with Playwright, `veo` via direct Gemini REST API, `api_template` skeleton for Runway/Luma/Kling, and `placeholder` for tests/dry runs). Outputs `video_gen/clips.json`.
 3. **`sync_merge`**: Synthesizes speech with neural TTS, calculates sentence/word timestamps with Whisper, cuts clips to exact timing, crops to 9:16 vertical, and renders burnt subtitles. Outputs `sync_merge/output.json`.
 4. **`qc`**: Automated quality assurance and compliance (aspect ratio, duration, audio levels, subtitle readability, policy review). Outputs `qc/report.json`. Pipeline halts at `PENDING_APPROVAL`.
 5. **`posting`**: Dispatches approved video to social platforms (Instagram Reels, YouTube Shorts) via publishing adapters. Runs only after human approval. Outputs `posting/result.json`.
@@ -23,7 +23,7 @@ To allow 5 agents to be developed simultaneously without collisions, every devel
 
 1. **Strict Directory Boundaries:**
    - When building `agents/<name>/`, edit **ONLY** `agents/<name>/` and `tests/agents/<name>/`.
-   - **NEVER** edit files in `core/`, `config/`, root `requirements.txt`, legacy files (`app.py`, `master_loop.py`, `agent_brain.py`, `flow_automator.py`, `assembly_line.py`, `ig_service.py`, `database.py`, `tunnel.py`), or `insight/`.
+   - **NEVER** edit files in `core/`, `config/`, root `requirements.txt`, legacy files (`app.py`, `master_loop.py`, `agent_brain.py`, `assembly_line.py`, `ig_service.py`, `database.py`, `tunnel.py`), or `insight/`.
 2. **Zero Direct Imports Between Agents:**
    - Agents must **NEVER** import each other (e.g. `import agents.content` inside `agents.video_gen` is strictly forbidden). An automated isolation test enforces this.
 3. **Communication Only Via Run Folder Files:**
@@ -169,7 +169,7 @@ To allow 5 agents to be developed simultaneously without collisions, every devel
 
 ---
 
-## 4. Run Lifecycle & Status Flow
+## 4. Run Lifecycle & Status Progression
 
 ```
 [create_run] -> RUNNING
@@ -237,3 +237,10 @@ Before committing any agent step:
 3. **Posting & Approval Screen Contract**:
    - Approval UI and Posting agent must parse `ai_review.suggestions` as an array of structured objects (`[{"area": str, "suggestion": str}]`), not as a plain string.
 
+### Video Generation Engines (`agents/video_gen`)
+- **`ai_code` (default; rename of `claude_code`, alias `"claude_code"` kept for old runs):** LLM writes an HTML animation rendered locally via Playwright. Uses whatever model AI Settings configures for `video_gen`.
+- **`veo`:** Direct Gemini API REST video generation with model-list probing (no hard-coded model name), LRO polling with timeout, real probe, and per-run max clips + cost cap guard (estimated cost recorded in `clips.json`).
+- **`api_template`:** Documented skeleton for Runway / Luma / Kling later (no implementation).
+- **`placeholder`:** Tests and dry runs only.
+- **Engine resolution order:** `RunSpec.video_engine` (run override) > per-user setting in `core/settings` > default (`"ai_code"`).
+- **Legacy removal:** The legacy browser-based VideoFX scraper and `setup_browser.bat` have been removed.

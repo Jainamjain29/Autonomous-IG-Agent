@@ -8,7 +8,6 @@ LEGACY_MODULES = {
     "app",
     "master_loop",
     "agent_brain",
-    "flow_automator",
     "assembly_line",
     "ig_service",
     "database",

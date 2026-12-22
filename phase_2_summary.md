@@ -8,13 +8,11 @@ Successfully integrated Playwright to enable autonomous web interactions, allowi
    - Installed the `playwright` python package into the isolated virtual environment (`.venv`).
    - Downloaded and configured the Chromium browser binaries required for headless automation.
 
-2. **Automator Script Setup**:
-   - Created `flow_automator.py` which was originally designed to set up the initial browser authentication state interactively.
+2. **Legacy Automator Script *(Removed)***:
+   - The original browser-scraping automator script (along with `setup_browser.bat`) was later removed and replaced by `agents/video_gen` with the `ai_code` (local Playwright HTML animation) and `veo` (Gemini REST API) engines.
 
-3. **Secure Cookie Authentication (Bypass)**:
-   - Since the interactive browser window was blocked by the background agent environment, we successfully pivoted to a direct cookie-injection approach.
-   - The user provided their active session cookies, which were safely stored as JSON into `data/cookies.json`. 
-   - This bypasses the need for manual GUI login and ensures the agent is perfectly authenticated for future headless operations!
+3. **Historical Note on Cookie Authentication *(Retired)***:
+   - The earlier cookie-injection approach for the legacy VideoFX UI was retired when the browser scraper was removed. Current video generation engines require no browser login or `cookies.json`.
 
 ## Status
-**Phase 2 Complete**. The agent now has a persistent, authenticated Google Flow session via `cookies.json` and is ready to automate content generation.
+**Historical Record (Superseded)**. Playwright remains installed for `agents/video_gen`'s local `ai_code` engine, and no legacy VideoFX session or cookies are used.

@@ -19,7 +19,7 @@ openai-whisper
 imageio-ffmpeg
 edge-tts
 
-# Browser automation (flow_automator.py) - run `playwright install chromium` after pip install
+# Browser automation (agents/video_gen AI-coded animation engine (ai_code)) - run `playwright install chromium` after pip install
 playwright
 
 # Insight Agent storage (insight/). 2.0.31+ is the first release supporting Python 3.13.

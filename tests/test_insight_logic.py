@@ -235,7 +235,7 @@ class FixtureTests(unittest.TestCase):
 
 
 class IsolationTests(unittest.TestCase):
-    FORBIDDEN = {"app", "master_loop", "agent_brain", "flow_automator", "assembly_line"}
+    FORBIDDEN = {"app", "master_loop", "agent_brain", "assembly_line"}
 
     def test_insight_does_not_import_pipeline_modules(self):
         root = os.path.dirname(insight.__file__)

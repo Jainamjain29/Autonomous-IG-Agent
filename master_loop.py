@@ -30,37 +30,26 @@ def generate_full_pipeline(topic=None, character=None, script=None, character_im
     plan = agent_brain.generate_video_plan(custom_topic=topic, custom_character=character, custom_script=script, character_image_path=char_img_path)
     script_text = plan['voiceover_script']
     
-    # 2. Flow Generation via Playwright
+    # 2. Legacy visual generation (removed; use agents/video_gen)
     db.save_setting("WORKFLOW_STATE", "GENERATING_VISUALS")
-    print(f"[automator] Launching Browser Automation to generate {len(plan['scenes'])} visual scenes...")
+    print(f"[automator] Legacy browser visual generation removed ({len(plan['scenes'])} scenes requested)...")
     
     import subprocess
-    import flow_automator
     
     clip_paths = []
-    # Create a real AI clip for each scene
+    # Create a fallback clip for each scene (legacy browser video generation was removed)
     for i, scene in enumerate(plan['scenes']):
         clip_path = os.path.join(WORKSPACE, f"scene_{i}.mp4")
         clip_paths.append(clip_path)
-        
-        visual_prompt = scene['visual_prompt']
-        style_modifier = "9:16 vertical video format, highly detailed, photorealistic. "
-        full_prompt = style_modifier + visual_prompt
         
         try:
             if os.path.exists(clip_path):
                 os.remove(clip_path)
                 
-            # Attempt to generate the video with the UI automation
-            flow_automator.generate_flow_video(full_prompt, clip_path)
-            
-            # Optional: Upscale individual scene right after generation to save peak memory
-            if enable_upscale:
-                print(f"[upscale] Upscaling scene {i}...")
-                upscaled_clip = os.path.join(WORKSPACE, f"scene_{i}_upscaled.mp4")
-                assembly_line.upscale_video(clip_path, upscaled_clip)
-                # Replace original with upscaled
-                os.replace(upscaled_clip, clip_path)
+            raise RuntimeError(
+                "Legacy browser video generation was removed. "
+                "Use the multi-agent pipeline (agents/video_gen) with the ai_code or veo engine."
+            )
                 
         except Exception as e:
             print(f"[automator] ERROR: Automation failed for scene {i}: {e}. Falling back to FFmpeg dummy clip.")

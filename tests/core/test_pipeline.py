@@ -159,7 +159,7 @@ class TestPipelineOrchestrator(unittest.TestCase):
 
     def test_approve_and_publish_success(self):
         """Pipeline can be approved and then published successfully."""
-        spec = RunSpec(mode="generate", topic="Approval Flow")
+        spec = RunSpec(mode="generate", topic="Approval Gate")
         run_id = run_pipeline(spec, base_dir=self.base_dir)
 
         # Approve
