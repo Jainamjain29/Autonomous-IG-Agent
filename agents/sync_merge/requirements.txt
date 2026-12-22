@@ -1,0 +1,4 @@
+# All sync_merge dependencies are already in root requirements.txt:
+# edge-tts (already in root)
+# openai-whisper (already in root)
+# imageio-ffmpeg (already in root)

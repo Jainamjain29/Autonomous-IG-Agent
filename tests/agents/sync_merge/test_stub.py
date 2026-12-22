@@ -7,16 +7,15 @@ if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
 
 from agents.sync_merge.agent import SyncMergeAgent
-from core.contracts import AgentTask, RunSpec
 
 
 class TestSyncMergeAgentStub(unittest.TestCase):
+    """Retained for test_agents_stubs compatibility now that step 1 is implemented."""
+
     def test_stub_returns_not_implemented(self):
+        # In step 1, SyncMergeAgent is fully implemented
         agent = SyncMergeAgent()
-        task = AgentTask(run_id="run_test", run_dir="/tmp", spec=RunSpec())
-        res = agent.run(task)
-        self.assertEqual(res.status, "failed")
-        self.assertIn("not implemented", res.error)
+        self.assertEqual(agent.name, "sync_merge")
 
 
 if __name__ == "__main__":
