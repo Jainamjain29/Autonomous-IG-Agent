@@ -23,9 +23,11 @@ from core.settings.service import (
     delete_api_key,
     get_api_key_status,
     get_effective_config,
+    get_video_settings,
     last_calls,
     reset_agent_config,
     save_agent_config,
+    save_video_settings,
     set_api_key,
     test_connection,
 )
@@ -380,6 +382,75 @@ with tab_agents:
                         else:
                             st.error(f"Backup Failed ({res.get('latency_ms')}ms)")
                         st.json(res)
+
+            if ag == "video_gen":
+                st.markdown("---")
+                st.markdown("### 🎬 Video Engine")
+                vs = get_video_settings("local")
+                vs_sources = vs.get("sources", {})
+                engine_options = ["ai_code", "veo", "placeholder"]
+                engine_labels = {
+                    "ai_code": "AI-Coded Animation (ai_code)",
+                    "veo": "Google Veo REST API (veo)",
+                    "placeholder": "Placeholder (placeholder)",
+                }
+                current_engine = vs.get("video_engine", "ai_code")
+                engine_idx = engine_options.index(current_engine) if current_engine in engine_options else 0
+
+                ve_col1, ve_col2 = st.columns(2)
+                with ve_col1:
+                    selected_engine = st.selectbox(
+                        f"Video Engine [{vs_sources.get('video_engine', 'default')}]",
+                        options=engine_options,
+                        index=engine_idx,
+                        format_func=lambda opt: engine_labels.get(opt, opt),
+                        key="video_gen_engine",
+                    )
+                    veo_model_input = st.text_input(
+                        f"Veo Model [{vs_sources.get('veo_model', 'default')}]",
+                        value=vs.get("veo_model", ""),
+                        placeholder="Leave blank to probe/auto-select, or enter model from list probe",
+                        key="video_gen_veo_model",
+                    )
+                with ve_col2:
+                    veo_max_clips_input = st.number_input(
+                        f"Veo Max Clips per Run [{vs_sources.get('veo_max_clips', 'default')}]",
+                        min_value=1,
+                        step=1,
+                        value=int(vs.get("veo_max_clips", 5)),
+                        key="video_gen_veo_max_clips",
+                    )
+                    veo_cost_cap_input = st.number_input(
+                        f"Veo Cost Cap USD per Run [{vs_sources.get('veo_cost_cap_usd', 'default')}]",
+                        min_value=0.0,
+                        step=0.25,
+                        value=float(vs.get("veo_cost_cap_usd", 5.0)),
+                        key="video_gen_veo_cost_cap_usd",
+                    )
+                    veo_cost_per_clip_input = st.number_input(
+                        f"Veo Estimated Cost per Clip USD [{vs_sources.get('veo_cost_per_clip_usd', 'default')}]",
+                        min_value=0.0,
+                        step=0.05,
+                        value=float(vs.get("veo_cost_per_clip_usd", 0.75)),
+                        key="video_gen_veo_cost_per_clip_usd",
+                    )
+
+                if st.button("💾 Save Video Engine Settings", key="save_video_engine_btn"):
+                    try:
+                        save_video_settings(
+                            {
+                                "video_engine": selected_engine,
+                                "veo_model": veo_model_input.strip(),
+                                "veo_max_clips": int(veo_max_clips_input),
+                                "veo_cost_cap_usd": float(veo_cost_cap_input),
+                                "veo_cost_per_clip_usd": float(veo_cost_per_clip_input),
+                            },
+                            user_id="local",
+                        )
+                        st.success("Saved Video Engine settings!")
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Error saving video engine settings: {err}")
 
             # Last AI calls table
             st.markdown("#### Recent AI Calls")

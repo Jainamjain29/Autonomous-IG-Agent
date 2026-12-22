@@ -184,9 +184,13 @@ def complete(
     expect_json = json_schema is not None
 
     # Resolve extra config parameters (base_url, max_tokens, api_key_env, etc.)
-    cfg_extras = {k: v for k, v in eff_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup", "sources")}
-    override_extras = {k: v for k, v in overrides.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup")}
-    backup_extras = {k: v for k, v in backup_cfg.items() if k not in ("provider", "model", "temperature", "timeout_s", "backup", "sources")}
+    _non_llm_keys = (
+        "provider", "model", "temperature", "timeout_s", "backup", "sources",
+        "video_engine", "veo_model", "veo_max_clips", "veo_cost_cap_usd", "veo_cost_per_clip_usd",
+    )
+    cfg_extras = {k: v for k, v in eff_cfg.items() if k not in _non_llm_keys}
+    override_extras = {k: v for k, v in overrides.items() if k not in _non_llm_keys}
+    backup_extras = {k: v for k, v in backup_cfg.items() if k not in _non_llm_keys}
 
     is_mocked_provider = execute_provider_call is not _DEFAULT_EXECUTE_PROVIDER_CALL
 

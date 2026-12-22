@@ -21,6 +21,7 @@ class RunSpec:
     video_path: Optional[str] = None
     platforms: List[str] = field(default_factory=lambda: ["instagram"])
     video: Optional[Dict[str, Any]] = None
+    video_engine: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -30,7 +31,8 @@ class RunSpec:
     def from_dict(cls, data: Dict[str, Any]) -> RunSpec:
         valid_fields = {
             "mode", "topic", "script", "character_text",
-            "character_image", "video_path", "platforms", "video", "extra"
+            "character_image", "video_path", "platforms", "video",
+            "video_engine", "extra"
         }
         filtered = {k: v for k, v in data.items() if k in valid_fields}
         return cls(**filtered)

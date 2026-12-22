@@ -32,6 +32,11 @@ agents:
     temperature: 0.4
     timeout_s: 180
     max_tokens: 16000
+    video_engine: ai_code
+    veo_model: ""
+    veo_max_clips: 5
+    veo_cost_cap_usd: 5.0
+    veo_cost_per_clip_usd: 0.75
     backup:
       provider: gemini
       model: gemini-2.5-flash

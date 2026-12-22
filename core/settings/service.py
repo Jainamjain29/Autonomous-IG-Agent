@@ -1,6 +1,7 @@
 """High-level service interface for managing agent configurations, API keys, and testing connections."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -31,6 +32,21 @@ OPENAI_COMPAT_PRESETS: Dict[str, str] = {
     "Ollama (local)": "http://localhost:11434/v1",
 }
 
+VALID_VIDEO_ENGINES: Set[str] = {"ai_code", "veo", "placeholder"}
+VIDEO_ENGINE_ALIASES: Dict[str, str] = {"claude_code": "ai_code"}
+DEFAULT_VIDEO_ENGINE: str = "ai_code"
+DEFAULT_VEO_MAX_CLIPS: int = 5
+DEFAULT_VEO_COST_CAP_USD: float = 5.0
+DEFAULT_VEO_COST_PER_CLIP_USD: float = 0.75
+
+_VIDEO_ENGINE_FIELDS: Set[str] = {
+    "video_engine",
+    "veo_model",
+    "veo_max_clips",
+    "veo_cost_cap_usd",
+    "veo_cost_per_clip_usd",
+}
+
 NON_SECRET_FIELDS: Set[str] = {
     "provider",
     "model",
@@ -39,6 +55,11 @@ NON_SECRET_FIELDS: Set[str] = {
     "temperature",
     "timeout_s",
     "max_tokens",
+    "video_engine",
+    "veo_model",
+    "veo_max_clips",
+    "veo_cost_cap_usd",
+    "veo_cost_per_clip_usd",
 }
 
 
@@ -199,6 +220,131 @@ def _validate_tier_config(tier_name: str, cfg: Dict[str, Any]) -> Dict[str, Any]
     return clean
 
 
+def normalize_video_engine(engine: str) -> str:
+    """Normalize and validate a video engine name.
+
+    Strips and lowercases the input, maps legacy aliases (e.g. 'claude_code' -> 'ai_code'),
+    and validates against VALID_VIDEO_ENGINES. Raises ValueError for unknown engines.
+    """
+    if not isinstance(engine, str):
+        raise ValueError(
+            f"Invalid video_engine: {engine!r}. Must be one of {sorted(VALID_VIDEO_ENGINES)}."
+        )
+    cleaned = engine.strip().lower()
+    cleaned = VIDEO_ENGINE_ALIASES.get(cleaned, cleaned)
+    if cleaned not in VALID_VIDEO_ENGINES:
+        raise ValueError(
+            f"Invalid video_engine: '{engine}'. Must be one of {sorted(VALID_VIDEO_ENGINES)}."
+        )
+    return cleaned
+
+
+def _validate_video_settings_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
+    clean: Dict[str, Any] = {}
+
+    if "video_engine" in updates and updates["video_engine"] is not None:
+        clean["video_engine"] = normalize_video_engine(updates["video_engine"])
+
+    if "veo_model" in updates:
+        raw_model = updates["veo_model"]
+        if not isinstance(raw_model, str):
+            raise ValueError("veo_model must be a string")
+        clean["veo_model"] = raw_model.strip()
+
+    if "veo_max_clips" in updates:
+        raw_clips = updates["veo_max_clips"]
+        if isinstance(raw_clips, bool):
+            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+        if isinstance(raw_clips, float) and not raw_clips.is_integer():
+            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+        try:
+            clips = int(raw_clips)
+        except Exception:
+            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+        if clips < 1:
+            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+        clean["veo_max_clips"] = clips
+
+    for cost_field in ("veo_cost_cap_usd", "veo_cost_per_clip_usd"):
+        if cost_field in updates:
+            raw_val = updates[cost_field]
+            if isinstance(raw_val, bool):
+                raise ValueError(f"{cost_field} must be a non-negative float (>= 0.0)")
+            try:
+                val = float(raw_val)
+            except Exception:
+                raise ValueError(f"{cost_field} must be a non-negative float (>= 0.0)")
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{cost_field} must be a non-negative float (>= 0.0)")
+            clean[cost_field] = val
+
+    return clean
+
+
+def get_video_settings(
+    user_id: str = "local",
+    config_path: Union[str, Path] = "config/agents.yaml",
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Resolve effective video engine settings for video_gen."""
+    eff = get_effective_config("video_gen", user_id=user_id, config_path=config_path, db_path=db_path)
+    eff_sources = eff.get("sources", {})
+
+    raw_engine = eff.get("video_engine")
+    if raw_engine is None or (isinstance(raw_engine, str) and not raw_engine.strip()):
+        video_engine = DEFAULT_VIDEO_ENGINE
+    else:
+        video_engine = normalize_video_engine(str(raw_engine))
+
+    raw_model = eff.get("veo_model")
+    veo_model = "" if raw_model is None else str(raw_model).strip()
+
+    raw_clips = eff.get("veo_max_clips")
+    veo_max_clips = DEFAULT_VEO_MAX_CLIPS if raw_clips is None else int(raw_clips)
+
+    raw_cap = eff.get("veo_cost_cap_usd")
+    veo_cost_cap_usd = DEFAULT_VEO_COST_CAP_USD if raw_cap is None else float(raw_cap)
+
+    raw_per_clip = eff.get("veo_cost_per_clip_usd")
+    veo_cost_per_clip_usd = DEFAULT_VEO_COST_PER_CLIP_USD if raw_per_clip is None else float(raw_per_clip)
+
+    sources = {
+        field: eff_sources.get(field, "default")
+        for field in (
+            "video_engine",
+            "veo_model",
+            "veo_max_clips",
+            "veo_cost_cap_usd",
+            "veo_cost_per_clip_usd",
+        )
+    }
+
+    return {
+        "video_engine": video_engine,
+        "veo_model": veo_model,
+        "veo_max_clips": veo_max_clips,
+        "veo_cost_cap_usd": veo_cost_cap_usd,
+        "veo_cost_per_clip_usd": veo_cost_per_clip_usd,
+        "sources": sources,
+    }
+
+
+def save_video_settings(
+    updates: Dict[str, Any],
+    user_id: str = "local",
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Validate and save video engine settings for video_gen without clobbering LLM fields."""
+    if not isinstance(updates, dict):
+        raise ValueError("updates must be a dictionary")
+
+    validated = _validate_video_settings_fields(updates)
+    existing = dict(store.get_agent_settings("video_gen", user_id, db_path) or {})
+    existing.update(validated)
+    store.save_agent_settings("video_gen", user_id, existing, db_path)
+    return get_video_settings(user_id=user_id, db_path=db_path)
+
+
 def save_agent_config(
     agent: str,
     user_id: str = "local",
@@ -216,6 +362,15 @@ def save_agent_config(
     if "backup" in cfg and isinstance(cfg["backup"], dict) and cfg["backup"]:
         clean_backup = _validate_tier_config("Backup", cfg["backup"])
         clean_cfg["backup"] = clean_backup
+
+    # Validate video engine fields if provided, and preserve existing ones for video_gen
+    if agent == "video_gen":
+        existing = store.get_agent_settings(agent, user_id, db_path) or {}
+        for field in _VIDEO_ENGINE_FIELDS:
+            if field in existing:
+                clean_cfg[field] = existing[field]
+    if any(field in cfg for field in _VIDEO_ENGINE_FIELDS):
+        clean_cfg.update(_validate_video_settings_fields(cfg))
 
     store.save_agent_settings(agent, user_id, clean_cfg, db_path)
 
@@ -295,7 +450,11 @@ def test_connection(
     if tier == "backup":
         tier_cfg = eff.get("backup", {})
     else:
-        tier_cfg = {k: v for k, v in eff.items() if k not in ("backup", "sources")}
+        tier_cfg = {
+            k: v
+            for k, v in eff.items()
+            if k not in ("backup", "sources") and k not in _VIDEO_ENGINE_FIELDS
+        }
 
     target_provider = tier_cfg.get("provider", "gemini")
     target_model = tier_cfg.get("model", "")
