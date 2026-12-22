@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type, Union
 
@@ -88,39 +88,53 @@ class VideoProvider(ABC):
         target: Optional[Dict[str, Any]] = None,
     ) -> ClipInfo:
         """Generate a video clip for a single scene and write it to out_path.
-        
+
         Args:
             scene: Scene dictionary from plan.json (id, narration, visual_prompt, duration_hint_s).
             character: Locked character model.
             out_path: Target filesystem path where MP4 must be written.
             target: Optional engine parameters (e.g. width, height, fps, duration).
-            
+
         Returns:
             ClipInfo with real probed dimensions and duration.
         """
         raise NotImplementedError
 
 
-# Registry mapping engine names to engine classes
+# Registry mapping canonical engine names to engine classes
 _PROVIDER_REGISTRY: Dict[str, Type[VideoProvider]] = {}
+
+# Backwards-compatibility aliases mapping legacy engine names to canonical names
+_PROVIDER_ALIASES: Dict[str, str] = {}
 
 
 def register_provider(name: str, provider_cls: Type[VideoProvider]) -> None:
-    """Register a VideoProvider class under a given name."""
-    _PROVIDER_REGISTRY[name.lower()] = provider_cls
+    """Register a VideoProvider class under a canonical engine name."""
+    _PROVIDER_REGISTRY[name.lower().strip()] = provider_cls
+
+
+def register_alias(alias: str, canonical: str) -> None:
+    """Register a legacy engine name alias pointing to a canonical engine name."""
+    _PROVIDER_ALIASES[alias.lower().strip()] = canonical.lower().strip()
+
+
+def resolve_provider_name(name: str) -> str:
+    """Normalize an engine name, resolving aliases to their canonical name."""
+    clean_name = name.lower().strip()
+    return _PROVIDER_ALIASES.get(clean_name, clean_name)
 
 
 def get_provider(name: str) -> VideoProvider:
-    """Retrieve an instantiated VideoProvider by engine name."""
-    clean_name = name.lower().strip()
-    if clean_name not in _PROVIDER_REGISTRY:
+    """Retrieve an instantiated VideoProvider by engine name or registered alias."""
+    canonical = resolve_provider_name(name)
+    if canonical not in _PROVIDER_REGISTRY:
         avail = ", ".join(sorted(_PROVIDER_REGISTRY.keys()))
         raise ValueError(
             f"Unknown video provider '{name}'. Available engines: [{avail}]"
         )
-    return _PROVIDER_REGISTRY[clean_name]()
+    return _PROVIDER_REGISTRY[canonical]()
 
 
 def list_providers() -> List[str]:
-    """Return list of registered provider names."""
+    """Return sorted list of canonical registered provider names."""
     return sorted(list(_PROVIDER_REGISTRY.keys()))

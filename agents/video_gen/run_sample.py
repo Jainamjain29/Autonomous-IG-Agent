@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from pathlib import Path
 from typing import Any, Dict, List
 
 import yaml
@@ -46,10 +45,10 @@ SAMPLE_SCENES: List[Dict[str, Any]] = [
 ]
 
 
-def run_sample(engine: str = "claude_code", scenes_count: int = 3, run_id: str | None = None) -> None:
+def run_sample(engine: str = "ai_code", scenes_count: int = 3, run_id: str | None = None) -> None:
     """Create or resume a run folder, write plan, run VideoGenAgent, and display results."""
     print("=" * 60)
-    print(f"🎬 VideoGenAgent Sample Run: engine='{engine}', scenes={scenes_count}")
+    print(f"VideoGenAgent Sample Run: engine='{engine}', scenes={scenes_count}")
     print("=" * 60)
 
     if run_id:
@@ -62,12 +61,15 @@ def run_sample(engine: str = "claude_code", scenes_count: int = 3, run_id: str |
         spec = RunSpec.from_dict(spec_data)
         print(f"Resuming existing run: {run_id}")
     else:
-        spec = RunSpec(
-            mode="generate",
-            topic=SAMPLE_TOPIC,
-            character_text=SAMPLE_CHARACTER_DESC,
-            extra={"video": {"provider": engine}},
-        )
+        spec_kwargs: Dict[str, Any] = {
+            "mode": "generate",
+            "topic": SAMPLE_TOPIC,
+            "character_text": SAMPLE_CHARACTER_DESC,
+            "extra": {"video": {"provider": engine}},
+        }
+        if hasattr(RunSpec, "__dataclass_fields__") and "video_engine" in RunSpec.__dataclass_fields__:
+            spec_kwargs["video_engine"] = engine
+        spec = RunSpec(**spec_kwargs)
         run_id = create_run(spec)
         run_dir = get_run_dir(run_id)
         print(f"Created fresh run: {run_id} at {run_dir}")
@@ -88,13 +90,13 @@ def run_sample(engine: str = "claude_code", scenes_count: int = 3, run_id: str |
     task = AgentTask(run_id=run_id, run_dir=str(run_dir), spec=spec)
     agent = VideoGenAgent()
 
-    print("\n⏳ Running VideoGenAgent...")
+    print("\nRunning VideoGenAgent...")
     t0 = time.monotonic()
     result = agent.run(task)
     elapsed = time.monotonic() - t0
 
     print("\n" + "=" * 60)
-    print(f"📊 Result Status: {result.status} (elapsed: {elapsed:.2f}s)")
+    print(f"Result Status: {result.status} (elapsed: {elapsed:.2f}s)")
     if result.summary:
         print(f"Summary: {result.summary}")
     if result.error:
@@ -104,15 +106,20 @@ def run_sample(engine: str = "claude_code", scenes_count: int = 3, run_id: str |
 
     clips_json = run_dir / "video_gen" / "clips.json"
     if clips_json.is_file():
-        print(f"\n📄 clips.json content ({clips_json}):")
+        print(f"\nclips.json content ({clips_json}):")
         with open(clips_json, "r", encoding="utf-8") as f:
             print(f.read())
     print("=" * 60)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run VideoGenAgent sample workflow")
-    parser.add_argument("--engine", default="claude_code", choices=["claude_code", "flow", "placeholder"], help="Video provider engine")
+    parser = argparse.ArgumentParser(description="Run VideoGenAgent sample script")
+    parser.add_argument(
+        "--engine",
+        default="ai_code",
+        choices=["ai_code", "claude_code", "veo", "placeholder"],
+        help="Video provider engine (claude_code is an alias for ai_code)",
+    )
     parser.add_argument("--scenes", type=int, default=3, help="Number of scenes to generate (1-3)")
     parser.add_argument("--run-id", type=str, default=None, help="Optional run ID to resume")
 

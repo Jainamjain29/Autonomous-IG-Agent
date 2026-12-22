@@ -1,9 +1,14 @@
-"""API Template skeleton for external video generation providers (Luma, Runway, Veo).
+"""API Template skeleton for future external video generation providers (Runway, Luma, Kling).
 
-This module serves as a reference architecture and skeleton showing how to
-implement an asynchronous job-based video API provider.
+This module serves as a reference architecture and interface skeleton showing how to
+implement an asynchronous job-based video API provider (such as Runway, Luma Dream
+Machine, or Kling) in a future release.
+
 NOTE: This template is NOT registered in the provider registry and does not execute
-network calls.
+network calls. Active engines are:
+- ``ai_code`` (default; also aliased as ``claude_code`` for older runs)
+- ``veo`` (direct Gemini REST API implementation in ``providers/veo.py``)
+- ``placeholder`` (local synthetic clips for dry-runs and unit tests)
 """
 from __future__ import annotations
 
@@ -16,7 +21,7 @@ from agents.video_gen.providers.base import Capabilities, CharacterModel, ClipIn
 
 
 class ApiVideoProviderTemplate(VideoProvider):
-    """Skeleton implementation for job-based external video generation APIs."""
+    """Skeleton implementation for future job-based external video APIs (Runway / Luma / Kling)."""
 
     def __init__(self, name: str = "api_template"):
         super().__init__(
@@ -34,15 +39,12 @@ class ApiVideoProviderTemplate(VideoProvider):
         self.job_timeout_s: float = 300.0
 
     def prepare(self, run_ctx: Dict[str, Any], character: CharacterModel) -> None:
-        """Called once per run. Verify credentials and stage character reference asset if needed."""
-        # 1. Read API credentials from environment or settings
-        # self.api_key = os.getenv(f"{self.name.upper()}_API_KEY")
-        # if not self.api_key:
-        #     raise ValueError(f"Missing API key for {self.name}")
+        """Called once per run. Verify credentials and stage character reference asset if needed.
 
-        # 2. If character reference image is local, optionally upload as reusable asset
-        # if character.reference_image:
-        #     self.character_asset_id = self._upload_asset(character.reference_image)
+        Expected integration pattern for Runway / Luma / Kling:
+        1. Resolve API key via ``core.settings.service.resolve_api_key(...)``.
+        2. Optionally upload ``character.reference_image`` as a reusable asset.
+        """
         pass
 
     def generate(
@@ -55,6 +57,7 @@ class ApiVideoProviderTemplate(VideoProvider):
         """Generate a video clip: submit job -> poll -> download -> probe -> ClipInfo."""
         scene_id = scene.get("id", 1)
         prompt = f"{character.locked_block}\n\nScene Prompt: {scene.get('visual_prompt', '')}"
+        _ = prompt  # Referenced by subclasses implementing _submit_job
 
         # Step 1: Submit Generation Job
         # job_id = self._submit_job(prompt=prompt, aspect_ratio="9:16")
@@ -63,6 +66,7 @@ class ApiVideoProviderTemplate(VideoProvider):
         # Step 2: Poll with backoff and timeout
         # download_url = self._poll_job(job_id=job_id, timeout_s=self.job_timeout_s)
         download_url = "https://example.com/mock.mp4"
+        _ = (job_id, download_url)
 
         # Step 3: Download to destination file
         # self._download_clip(download_url=download_url, dest_path=out_path)
@@ -80,7 +84,7 @@ class ApiVideoProviderTemplate(VideoProvider):
         )
 
     def _submit_job(self, prompt: str, aspect_ratio: str = "9:16") -> str:
-        """Submit generation request to API and return job ID."""
+        """Submit generation request to API (Runway / Luma / Kling) and return job ID."""
         raise NotImplementedError("Skeleton method: implement API request payload")
 
     def _poll_job(self, job_id: str, timeout_s: float = 300.0) -> str:

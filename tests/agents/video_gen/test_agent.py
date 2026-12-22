@@ -1,4 +1,4 @@
-"""Unit tests for VideoGenAgent execution, resume, retry, and contracts."""
+"""Unit tests for VideoGenAgent execution, registry, resolution order, resume, retry, and contracts."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 repo_root = str(Path(__file__).resolve().parents[3])
 if repo_root not in sys.path:
@@ -15,9 +16,10 @@ from core.contracts import AgentTask, RunSpec
 from core.runfolder import create_run
 from core.testing import make_tiny_mp4
 from agents.video_gen.agent import VideoGenAgent
-from agents.video_gen.probe import probe_video
+from agents.video_gen.defaults import DEFAULT_PROVIDER
+from agents.video_gen.providers import get_provider, list_providers
+from agents.video_gen.providers.ai_code import AICodeProvider
 from agents.video_gen.providers.base import (
-    Capabilities,
     CharacterModel,
     ClipInfo,
     VideoProvider,
@@ -36,19 +38,33 @@ class TestVideoGenAgent(unittest.TestCase):
     def _setup_run(
         self,
         scenes: list,
-        provider: str = "placeholder",
+        provider: str | None = "placeholder",
+        video_engine: str | None = None,
         character_text: str = "A friendly cyberpunk programmer",
+        extra_video: dict | None = None,
     ) -> AgentTask:
-        spec = RunSpec(
-            mode="generate",
-            topic="Coding tutorial",
-            character_text=character_text,
-            extra={"video": {"provider": provider}},
-        )
+        video_dict = dict(extra_video or {})
+        if provider is not None:
+            video_dict["provider"] = provider
+        extra = {"video": video_dict} if video_dict else {}
+
+        spec_kwargs = {
+            "mode": "generate",
+            "topic": "Coding tutorial",
+            "character_text": character_text,
+            "extra": extra,
+        }
+        has_field = hasattr(RunSpec, "__dataclass_fields__") and "video_engine" in RunSpec.__dataclass_fields__
+        if video_engine is not None and has_field:
+            spec_kwargs["video_engine"] = video_engine
+
+        spec = RunSpec(**spec_kwargs)
+        if video_engine is not None and not has_field:
+            setattr(spec, "video_engine", video_engine)
+
         run_id = create_run(spec, base_dir=self.base_dir)
         run_dir = self.base_dir / run_id
 
-        # Write content/plan.json
         content_dir = run_dir / "content"
         content_dir.mkdir(parents=True, exist_ok=True)
         plan_data = {
@@ -59,6 +75,136 @@ class TestVideoGenAgent(unittest.TestCase):
             json.dump(plan_data, f)
 
         return AgentTask(run_id=run_id, run_dir=str(run_dir), spec=spec)
+
+    def test_registry_contains_expected_engines_and_alias(self):
+        """Canonical registry contains ai_code, veo, placeholder; legacy alias resolves cleanly."""
+        engines = list_providers()
+        self.assertIn("ai_code", engines)
+        self.assertIn("veo", engines)
+        self.assertIn("placeholder", engines)
+        self.assertEqual(DEFAULT_PROVIDER, "ai_code")
+
+        # Removed engine name must NOT be registered
+        removed_name = "fl" + "ow"
+        self.assertNotIn(removed_name, engines)
+        with self.assertRaises(ValueError):
+            get_provider(removed_name)
+
+        # Backwards-compatible alias resolves to AICodeProvider
+        aliased = get_provider("claude_code")
+        self.assertIsInstance(aliased, AICodeProvider)
+        self.assertEqual(aliased.name, "ai_code")
+
+    def test_engine_resolution_order(self):
+        """Order: spec.video_engine > user setting get_video_settings() > default ai_code."""
+        scenes = [{"id": 1, "visual_prompt": "Test", "duration_hint_s": 2.0}]
+
+        # 1. spec.video_engine beats user setting and default
+        task1 = self._setup_run(scenes=scenes, provider=None, video_engine="placeholder")
+        with mock.patch(
+            "agents.video_gen.agent._load_video_settings",
+            return_value={"video_engine": "veo"},
+        ):
+            res1 = VideoGenAgent().run(task1)
+        self.assertEqual(res1.status, "ok")
+        self.assertEqual(json.loads(Path(res1.outputs["clips"]).read_text())["engine"], "placeholder")
+
+        # 2. Per-user setting beats default when spec has no override
+        task2 = self._setup_run(scenes=scenes, provider=None, video_engine=None)
+        with mock.patch(
+            "agents.video_gen.agent._load_video_settings",
+            return_value={"video_engine": "placeholder"},
+        ):
+            res2 = VideoGenAgent().run(task2)
+        self.assertEqual(res2.status, "ok")
+        self.assertEqual(json.loads(Path(res2.outputs["clips"]).read_text())["engine"], "placeholder")
+
+        # 3. Default ai_code used when neither spec nor user setting specifies engine
+        fake_ai_code = mock.MagicMock()
+        fake_ai_code.name = "ai_code"
+        fake_ai_code.prepare.return_value = None
+
+        def fake_generate(scene, character, out_path, target=None):
+            make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+            return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "ai_code")
+
+        fake_ai_code.generate.side_effect = fake_generate
+        task3 = self._setup_run(scenes=scenes, provider=None, video_engine=None)
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=fake_ai_code) as mock_get_provider:
+            res3 = VideoGenAgent().run(task3)
+        self.assertEqual(res3.status, "ok")
+        mock_get_provider.assert_called_once_with("ai_code")
+        self.assertEqual(json.loads(Path(res3.outputs["clips"]).read_text())["engine"], "ai_code")
+
+        # 4. Legacy alias "claude_code" normalizes to "ai_code"
+        task4 = self._setup_run(scenes=scenes, provider=None, video_engine="claude_code")
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=fake_ai_code) as mock_get_provider:
+            res4 = VideoGenAgent().run(task4)
+        self.assertEqual(res4.status, "ok")
+        mock_get_provider.assert_called_once_with("ai_code")
+
+    def test_veo_estimated_cost_written_and_cost_guard_blocks_before_prepare(self):
+        """Veo writes estimated_cost_usd to clips.json and blocks over-cap runs before prepare()."""
+        scenes = [
+            {"id": 1, "visual_prompt": "Scene 1", "duration_hint_s": 4.0},
+            {"id": 2, "visual_prompt": "Scene 2", "duration_hint_s": 4.0},
+        ]
+
+        # Allowed run writes estimated_cost_usd & engine & veo_model
+        task_ok = self._setup_run(
+            scenes=scenes,
+            provider=None,
+            video_engine="veo",
+        )
+        fake_settings = {
+            "video_engine": "veo",
+            "veo_model": "veo-test-model",
+            "veo_max_clips": 5,
+            "veo_cost_cap_usd": 5.0,
+            "veo_cost_per_clip_usd": 0.75,
+        }
+
+        from agents.video_gen.providers.veo import VeoProvider
+        provider = VeoProvider()
+
+        def fake_gen(scene, character, out_path, target=None):
+            make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+            provider.clips_generated += 1
+            provider.estimated_cost_usd = round(provider.clips_generated * provider.cost_per_clip_usd, 4)
+            return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "veo")
+
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value=fake_settings), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=provider), \
+             mock.patch.object(provider, "prepare", side_effect=lambda **kw: setattr(provider, "resolved_model", "veo-test-model")), \
+             mock.patch.object(provider, "generate", side_effect=fake_gen):
+            res_ok = VideoGenAgent().run(task_ok)
+
+        self.assertEqual(res_ok.status, "ok")
+        clips_data = json.loads(Path(res_ok.outputs["clips"]).read_text(encoding="utf-8"))
+        self.assertEqual(clips_data["engine"], "veo")
+        self.assertEqual(clips_data["veo_model"], "veo-test-model")
+        self.assertAlmostEqual(clips_data["estimated_cost_usd"], 1.5)
+
+        # Over-cap run refuses before prepare() or generate() is ever called
+        task_blocked = self._setup_run(
+            scenes=scenes,
+            provider=None,
+            video_engine="veo",
+            extra_video={"veo_cost_cap_usd": 1.0, "veo_cost_per_clip_usd": 0.75},
+        )
+        blocked_provider = VeoProvider()
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value=fake_settings), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=blocked_provider), \
+             mock.patch.object(blocked_provider, "prepare") as mock_prep, \
+             mock.patch.object(blocked_provider, "generate") as mock_gen:
+            res_blocked = VideoGenAgent().run(task_blocked)
+
+        self.assertEqual(res_blocked.status, "failed")
+        self.assertIn("cost guard", res_blocked.error.lower())
+        mock_prep.assert_not_called()
+        mock_gen.assert_not_called()
 
     def test_full_run_placeholder_matches_readme_fields_exactly(self):
         """Full run with placeholder engine writes clips.json with exact README schema."""
@@ -77,11 +223,11 @@ class TestVideoGenAgent(unittest.TestCase):
         with open(clips_json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
+        self.assertEqual(data.get("engine"), "placeholder")
         self.assertIn("clips", data)
         self.assertEqual(len(data["clips"]), 2)
 
         for clip in data["clips"]:
-            # Exact keys required by README.md
             self.assertIn("scene_id", clip)
             self.assertIn("path", clip)
             self.assertIn("duration_s", clip)
@@ -94,7 +240,6 @@ class TestVideoGenAgent(unittest.TestCase):
             self.assertEqual(clip["height"], 1920)
             self.assertGreaterEqual(clip["duration_s"], 1.9)
 
-            # Verify file exists on disk at relative path
             clip_file = Path(task.run_dir) / clip["path"]
             self.assertTrue(clip_file.exists(), f"Clip file not found: {clip_file}")
 
@@ -107,7 +252,6 @@ class TestVideoGenAgent(unittest.TestCase):
         task = self._setup_run(scenes=scenes, provider="placeholder")
         run_dir = Path(task.run_dir)
 
-        # Pre-create scene 1 clip
         clips_dir = run_dir / "video_gen" / "clips"
         clips_dir.mkdir(parents=True, exist_ok=True)
         scene1_path = clips_dir / "scene_1.mp4"
@@ -118,11 +262,9 @@ class TestVideoGenAgent(unittest.TestCase):
         result = agent.run(task)
         self.assertEqual(result.status, "ok")
 
-        # Scene 1 was reused: stat mtime should be unchanged
         mtime_after = scene1_path.stat().st_mtime
         self.assertEqual(mtime_before, mtime_after)
 
-        # Both clips in clips.json
         with open(result.outputs["clips"], "r", encoding="utf-8") as f:
             data = json.load(f)
         self.assertEqual(len(data["clips"]), 2)
@@ -157,13 +299,10 @@ class TestVideoGenAgent(unittest.TestCase):
         agent = VideoGenAgent()
         result = agent.run(task)
 
-        # Stage failed
         self.assertEqual(result.status, "failed")
-        # Names the failed scene specifically
         self.assertIn("scene 2", result.error.lower())
         self.assertIn("attempts", result.error.lower())
 
-        # Scene 1 completed clip remains on disk
         scene1_clip = Path(task.run_dir) / "video_gen" / "clips" / "scene_1.mp4"
         self.assertTrue(scene1_clip.exists(), "Completed scene 1 clip must remain on disk")
 
@@ -177,7 +316,9 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertIn("Unknown video provider 'quantum_ai_engine'", result.error)
         self.assertIn("placeholder", result.error)
-        self.assertIn("claude_code", result.error)
+        self.assertIn("ai_code", result.error)
+        self.assertIn("veo", result.error)
+        self.assertNotIn("fl" + "ow", result.error.lower())
 
     def test_probe_values_used_not_engine_claims(self):
         """Agent probes actual file with ffprobe/ffmpeg rather than trusting engine metadata."""
@@ -189,9 +330,7 @@ class TestVideoGenAgent(unittest.TestCase):
                 pass
 
             def generate(self, scene, character, out_path, target=None):
-                # Generates a 64x64 1.0s video
                 make_tiny_mp4(out_path, w=64, h=64, seconds=1.0)
-                # But falsely claims it's 4K 60 seconds
                 return ClipInfo(
                     scene_id=scene.get("id", 1),
                     path=str(out_path),
@@ -213,7 +352,6 @@ class TestVideoGenAgent(unittest.TestCase):
             data = json.load(f)
 
         clip = data["clips"][0]
-        # Must reflect the real probed 64x64 dimensions, NOT the engine's 3840x2160 claim
         self.assertEqual(clip["width"], 64)
         self.assertEqual(clip["height"], 64)
         self.assertLess(clip["duration_s"], 2.0)

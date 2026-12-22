@@ -1,4 +1,4 @@
-"""Claude Code animation engine: AI-coded HTML/CSS/SVG animations rendered via Playwright."""
+"""AI Code animation engine: AI-coded HTML/CSS/SVG animations rendered via Playwright."""
 from __future__ import annotations
 
 import base64
@@ -7,7 +7,7 @@ import re
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 import imageio_ffmpeg
 from playwright.sync_api import sync_playwright
@@ -94,12 +94,17 @@ SCENE_HTML_SCHEMA = {
 }
 
 
-class ClaudeCodeProvider(VideoProvider):
-    """Generates animations via AI-coded HTML/CSS/SVG and renders deterministically using Playwright."""
+class AICodeProvider(VideoProvider):
+    """Generates animations via AI-coded HTML/CSS/SVG and renders deterministically using Playwright.
+
+    All LLM calls go through ``core.llm.complete(agent="video_gen", ...)`` without
+    hard-coding a model name, so whatever model is configured in AI Settings for
+    ``video_gen`` (Claude, Gemini, or any ``openai_compat`` endpoint) is used.
+    """
 
     def __init__(self, render_timeout_s: float = RENDER_TIMEOUT_S):
         super().__init__(
-            name="claude_code",
+            name="ai_code",
             capabilities=Capabilities(
                 supports_9x16=True,
                 supports_reference_image=True,
@@ -425,7 +430,7 @@ class ClaudeCodeProvider(VideoProvider):
         timeout_s: float = RENDER_TIMEOUT_S,
     ) -> None:
         """Render HTML frame-by-frame via Playwright and pipe PNG bytes to FFmpeg.
-        
+
         Includes a watchdog timer to terminate browser and FFmpeg if timeout_s is exceeded.
         """
         out_path = Path(out_path)
@@ -585,5 +590,5 @@ class ClaudeCodeProvider(VideoProvider):
                     pass
 
 
-# Register provider
-register_provider("claude_code", ClaudeCodeProvider)
+# Register canonical engine
+register_provider("ai_code", AICodeProvider)

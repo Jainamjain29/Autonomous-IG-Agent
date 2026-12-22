@@ -10,9 +10,16 @@ import yaml
 from core.agent import BaseAgent
 from core.contracts import AgentResult, AgentTask
 from core.runfolder import append_event
-from agents.video_gen.defaults import DEFAULT_PROVIDER, ENGINE_RETRIES, MAX_SCENE_RETRIES
+from agents.video_gen.defaults import (
+    DEFAULT_PROVIDER,
+    DEFAULT_VEO_COST_CAP_USD,
+    DEFAULT_VEO_COST_PER_CLIP_USD,
+    DEFAULT_VEO_MAX_CLIPS,
+    ENGINE_RETRIES,
+    MAX_SCENE_RETRIES,
+)
 from agents.video_gen.probe import probe_video
-from agents.video_gen.providers import CharacterModel, get_provider
+from agents.video_gen.providers import CharacterModel, get_provider, resolve_provider_name
 
 
 def _safe_append_event(run_dir: Union[str, Path], event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
@@ -20,6 +27,17 @@ def _safe_append_event(run_dir: Union[str, Path], event_type: str, data: Optiona
         append_event(run_dir, event_type, data)
     except Exception:
         pass
+
+
+def _load_video_settings() -> Dict[str, Any]:
+    """Read per-user video settings from core.settings.service when available."""
+    try:
+        from core.settings.service import get_video_settings
+
+        settings = get_video_settings()
+        return settings if isinstance(settings, dict) else {}
+    except Exception:
+        return {}
 
 
 class VideoGenAgent(BaseAgent):
@@ -52,7 +70,7 @@ class VideoGenAgent(BaseAgent):
             _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
             return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
-        # 2. Read spec.yaml for provider and character configuration
+        # 2. Read spec.yaml and per-user video settings
         spec_yaml: Dict[str, Any] = {}
         spec_path = Path(task.run_dir) / "spec.yaml"
         if spec_path.is_file():
@@ -62,22 +80,105 @@ class VideoGenAgent(BaseAgent):
             except Exception:
                 pass
 
-        # Determine engine name
-        video_cfg = task.spec.extra.get("video") if isinstance(task.spec.extra, dict) else None
-        if not video_cfg and isinstance(spec_yaml.get("video"), dict):
-            video_cfg = spec_yaml["video"]
+        video_settings = _load_video_settings()
 
-        provider_name = DEFAULT_PROVIDER
-        if isinstance(video_cfg, dict) and video_cfg.get("provider"):
-            provider_name = str(video_cfg["provider"])
+        # Merge run-level video configuration dicts (extra.video > spec.video > spec_yaml.video)
+        video_cfg: Dict[str, Any] = {}
+        if isinstance(spec_yaml.get("video"), dict):
+            video_cfg.update(spec_yaml["video"])
+        if isinstance(getattr(task.spec, "video", None), dict):
+            video_cfg.update(task.spec.video)
+        if isinstance(task.spec.extra, dict) and isinstance(task.spec.extra.get("video"), dict):
+            video_cfg.update(task.spec.extra["video"])
 
-        # Resolve engine
+        # Engine resolution order:
+        # 1. Run override: spec.video_engine (or fallback run-level video.provider)
+        # 2. Per-user setting: core.settings.service.get_video_settings()["video_engine"]
+        # 3. Default: defaults.DEFAULT_PROVIDER ("ai_code")
+        spec_video_engine = getattr(task.spec, "video_engine", None)
+        if isinstance(spec_video_engine, str) and spec_video_engine.strip():
+            raw_provider_name = spec_video_engine.strip()
+        elif video_cfg.get("provider"):
+            raw_provider_name = str(video_cfg["provider"]).strip()
+        elif video_settings.get("video_engine"):
+            raw_provider_name = str(video_settings["video_engine"]).strip()
+        else:
+            raw_provider_name = DEFAULT_PROVIDER
+
+        # Normalize legacy aliases (e.g., "claude_code" -> "ai_code")
+        provider_name = resolve_provider_name(raw_provider_name)
+
+        # Resolve engine (unknown or removed names raise a clear ValueError listing available engines)
         try:
             engine = get_provider(provider_name)
         except Exception as e:
             err_msg = f"Failed to load video engine: {e}"
-            append_event(task.run_dir, "video_gen_error", {"error": err_msg})
+            _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
             return AgentResult(status="failed", error=err_msg, summary=err_msg)
+
+        # Merge effective Veo settings (run overrides > per-user settings > defaults)
+        effective_veo_settings: Dict[str, Any] = {
+            "veo_model": video_cfg.get("veo_model", video_settings.get("veo_model")),
+            "veo_max_clips": int(
+                video_cfg.get("veo_max_clips", video_settings.get("veo_max_clips", DEFAULT_VEO_MAX_CLIPS))
+            ),
+            "veo_cost_cap_usd": float(
+                video_cfg.get(
+                    "veo_cost_cap_usd",
+                    video_settings.get("veo_cost_cap_usd", DEFAULT_VEO_COST_CAP_USD),
+                )
+            ),
+            "veo_cost_per_clip_usd": float(
+                video_cfg.get(
+                    "veo_cost_per_clip_usd",
+                    video_settings.get("veo_cost_per_clip_usd", DEFAULT_VEO_COST_PER_CLIP_USD),
+                )
+            ),
+        }
+
+        # Pre-scan scenes to identify resumable existing valid clips vs scenes needing generation
+        scene_plan: List[Dict[str, Any]] = []
+        for idx, scene in enumerate(scenes):
+            scene_id = scene.get("id", idx + 1)
+            safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(scene_id))
+            out_clip_path = clips_dir / f"scene_{safe_id}.mp4"
+            legacy_clip_path = agent_dir / f"scene_{safe_id}.mp4"
+
+            existing_valid_path: Optional[Path] = None
+            existing_probe: Optional[tuple[float, int, int]] = None
+            for candidate in (out_clip_path, legacy_clip_path):
+                if candidate.is_file():
+                    try:
+                        dur, w, h = probe_video(candidate)
+                        if dur > 0 and w > 0 and h > 0:
+                            existing_valid_path = candidate
+                            existing_probe = (dur, w, h)
+                            break
+                    except Exception:
+                        pass
+
+            scene_plan.append({
+                "scene": scene,
+                "scene_id": scene_id,
+                "out_clip_path": out_clip_path,
+                "existing_valid_path": existing_valid_path,
+                "existing_probe": existing_probe,
+            })
+
+        scenes_to_generate = sum(1 for item in scene_plan if item["existing_valid_path"] is None)
+
+        # Apply Veo settings and enforce cost guard BEFORE prepare() / any HTTP call
+        estimated_cost_usd: Optional[float] = None
+        if engine.name == "veo":
+            if hasattr(engine, "apply_settings"):
+                engine.apply_settings(effective_veo_settings, override_explicit=True)
+            try:
+                if hasattr(engine, "check_cost_guard"):
+                    estimated_cost_usd = engine.check_cost_guard(scenes_to_generate)
+            except Exception as e:
+                err_msg = f"Veo cost guard refused generation: {e}"
+                _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
+                return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
         # Build CharacterModel
         char_desc = (
@@ -94,44 +195,35 @@ class VideoGenAgent(BaseAgent):
         character = CharacterModel.build(description=char_desc, reference_image=char_img)
 
         # 3. Prepare engine for run
-        run_ctx = {
+        run_ctx: Dict[str, Any] = {
             "run_id": task.run_id,
             "run_dir": task.run_dir,
             "agent_dir": agent_dir,
+            "planned_clips": scenes_to_generate,
+            "video_settings": effective_veo_settings if engine.name == "veo" else video_settings,
         }
         try:
             engine.prepare(run_ctx=run_ctx, character=character)
-            append_event(task.run_dir, "video_gen_prepared", {"provider": engine.name})
+            _safe_append_event(task.run_dir, "video_gen_prepared", {"provider": engine.name})
         except Exception as e:
             err_msg = f"Engine prepare failed ({engine.name}): {e}"
-            append_event(task.run_dir, "video_gen_error", {"error": err_msg})
+            _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
             return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
         # 4. Generate clips for each scene (resumable)
         clips_records: List[Dict[str, Any]] = []
         retries = ENGINE_RETRIES.get(engine.name, MAX_SCENE_RETRIES)
 
-        for idx, scene in enumerate(scenes):
-            scene_id = scene.get("id", idx + 1)
-            safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(scene_id))
-            out_clip_path = clips_dir / f"scene_{safe_id}.mp4"
-            legacy_clip_path = agent_dir / f"scene_{safe_id}.mp4"
+        for item in scene_plan:
+            scene = item["scene"]
+            scene_id = item["scene_id"]
+            out_clip_path = item["out_clip_path"]
+            existing_valid_path = item["existing_valid_path"]
+            existing_probe = item["existing_probe"]
 
-            # Check if valid clip already exists (resumable check)
-            existing_valid_path: Optional[Path] = None
-            for candidate in [out_clip_path, legacy_clip_path]:
-                if candidate.is_file():
-                    try:
-                        dur, w, h = probe_video(candidate)
-                        if dur > 0 and w > 0 and h > 0:
-                            existing_valid_path = candidate
-                            break
-                    except Exception:
-                        pass
-
-            if existing_valid_path:
+            if existing_valid_path and existing_probe:
                 rel_path = str(existing_valid_path.relative_to(task.run_dir)).replace("\\", "/")
-                dur, w, h = probe_video(existing_valid_path)
+                dur, w, h = existing_probe
                 clips_records.append({
                     "scene_id": scene_id,
                     "path": rel_path,
@@ -140,7 +232,7 @@ class VideoGenAgent(BaseAgent):
                     "height": h,
                     "provider": engine.name,
                 })
-                append_event(task.run_dir, "video_gen_clip_skipped", {
+                _safe_append_event(task.run_dir, "video_gen_clip_skipped", {
                     "scene_id": scene_id,
                     "reason": "existing_valid_clip",
                     "path": rel_path,
@@ -207,10 +299,28 @@ class VideoGenAgent(BaseAgent):
                 )
 
         # 5. Write output clips.json
-        clips_data = {"clips": clips_records}
+        clips_data: Dict[str, Any] = {
+            "engine": engine.name,
+            "clips": clips_records,
+        }
+        if engine.name == "veo":
+            if estimated_cost_usd is None:
+                estimated_cost_usd = round(
+                    scenes_to_generate * effective_veo_settings["veo_cost_per_clip_usd"],
+                    4,
+                )
+            clips_data["estimated_cost_usd"] = round(
+                float(getattr(engine, "estimated_cost_usd", estimated_cost_usd)),
+                4,
+            )
+            resolved_model = getattr(engine, "resolved_model", None) or effective_veo_settings.get("veo_model")
+            if resolved_model:
+                clips_data["veo_model"] = resolved_model
+
         output_file = self.write_output_json(task, "clips.json", clips_data)
 
         _safe_append_event(task.run_dir, "video_gen_completed", {
+            "engine": engine.name,
             "clips_count": len(clips_records),
             "output_path": str(output_file),
         })

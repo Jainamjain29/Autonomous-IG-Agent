@@ -1,4 +1,4 @@
-"""Unit and integration tests for ClaudeCodeProvider engine."""
+"""Unit and integration tests for AICodeProvider engine."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 repo_root = str(Path(__file__).resolve().parents[3])
 if repo_root not in sys.path:
@@ -13,9 +14,9 @@ if repo_root not in sys.path:
 
 import core.llm.gateway as gateway
 from core.testing import FakeLLM
-from agents.video_gen.probe import probe_video
+from agents.video_gen.providers import ai_code as ai_code_module
+from agents.video_gen.providers.ai_code import AICodeProvider
 from agents.video_gen.providers.base import CharacterModel
-from agents.video_gen.providers.claude_code import ClaudeCodeProvider
 
 
 VALID_DESIGN_KIT = {
@@ -74,7 +75,7 @@ VALID_HTML = """<!DOCTYPE html>
 </html>"""
 
 
-class TestClaudeCodeProvider(unittest.TestCase):
+class TestAICodeProvider(unittest.TestCase):
     def setUp(self):
         FakeLLM.reset()
         self.fake = FakeLLM.get_instance()
@@ -89,32 +90,66 @@ class TestClaudeCodeProvider(unittest.TestCase):
                 }
             },
         }
-        self.claude_tmp_dir = tempfile.TemporaryDirectory()
-        self.run_dir = Path(self.claude_tmp_dir.name)
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.run_dir = Path(self.tmp_dir.name)
         self.agent_dir = self.run_dir / "video_gen"
         self.agent_dir.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
-        self.claude_tmp_dir.cleanup()
+        self.tmp_dir.cleanup()
         gateway._AGENTS_CONFIG_CACHE = self._orig_config
         FakeLLM.reset()
 
+    def test_calls_llm_complete_without_hardcoded_model(self):
+        """AICodeProvider calls core.llm.complete(agent='video_gen', ...) with no model= kwarg."""
+        captured_calls = []
+
+        class _Resp:
+            def __init__(self, data):
+                self.data = data
+                self.text = json.dumps(data)
+
+        def fake_complete(*args, **kwargs):
+            captured_calls.append((args, kwargs))
+            if len(captured_calls) == 1:
+                return _Resp(VALID_DESIGN_KIT)
+            return _Resp({"html": VALID_HTML})
+
+        with mock.patch.object(ai_code_module, "complete", side_effect=fake_complete), \
+             mock.patch.object(AICodeProvider, "_render_html_to_mp4") as mock_render, \
+             mock.patch.object(ai_code_module, "probe_video", return_value=(2.0, 1080, 1920)):
+            provider = AICodeProvider()
+            self.assertEqual(provider.name, "ai_code")
+            character = CharacterModel.build(description="Robot")
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
+
+            out_mp4 = self.agent_dir / "clips" / "scene_1.mp4"
+            clip = provider.generate(
+                scene={"id": 1, "visual_prompt": "Spinning cube", "duration_hint_s": 2.0},
+                character=character,
+                out_path=out_mp4,
+            )
+            mock_render.assert_called_once()
+
+        self.assertEqual(clip.provider, "ai_code")
+        self.assertEqual(len(captured_calls), 2)
+        for _args, kwargs in captured_calls:
+            self.assertEqual(kwargs.get("agent"), "video_gen")
+            self.assertNotIn("model", kwargs)
+
     def test_real_render_to_mp4_with_render_frame(self):
         """FakeLLM returns valid HTML with renderFrame -> real render to short 1080x1920 MP4."""
-        # 1. Script prepare response
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
 
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Friendly tech robot")
         provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
 
-        # 2. Script scene generation HTML
         self.fake.set_response("video_gen", {"html": VALID_HTML})
 
         out_mp4 = self.agent_dir / "clips" / "scene_1.mp4"
         scene = {"id": 1, "visual_prompt": "Rotating robot interface", "duration_hint_s": 2.0}
 
-        # Fast render in test: 5 FPS, 2.0s, real 1080x1920
         clip_info = provider.generate(
             scene=scene,
             character=character,
@@ -124,12 +159,11 @@ class TestClaudeCodeProvider(unittest.TestCase):
 
         self.assertTrue(out_mp4.exists())
         self.assertEqual(clip_info.scene_id, 1)
-        self.assertEqual(clip_info.provider, "claude_code")
+        self.assertEqual(clip_info.provider, "ai_code")
         self.assertEqual(clip_info.width, 1080)
         self.assertEqual(clip_info.height, 1920)
         self.assertGreaterEqual(clip_info.duration_s, 1.9)
 
-        # Verify scenes HTML was saved
         scene_html_file = self.agent_dir / "scenes" / "1.html"
         self.assertTrue(scene_html_file.exists())
 
@@ -148,7 +182,7 @@ class TestClaudeCodeProvider(unittest.TestCase):
 </body>
 </html>"""
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Explorer")
         provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
 
@@ -156,7 +190,6 @@ class TestClaudeCodeProvider(unittest.TestCase):
         out_mp4 = self.agent_dir / "clips" / "scene_net.mp4"
         scene = {"id": 1, "visual_prompt": "Network test", "duration_hint_s": 2.0}
 
-        # Renders without error because network requests are safely intercepted/aborted
         clip_info = provider.generate(
             scene=scene,
             character=character,
@@ -171,11 +204,10 @@ class TestClaudeCodeProvider(unittest.TestCase):
         invalid_html = "<html><body><h1>No renderFrame here</h1></body></html>"
 
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Artist")
         provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
 
-        # Both attempts return invalid HTML
         self.fake.set_response("video_gen", {"html": invalid_html})
         out_mp4 = self.agent_dir / "clips" / "scene_fail.mp4"
         scene = {"id": 42, "visual_prompt": "Broken animation", "duration_hint_s": 2.0}
@@ -191,33 +223,24 @@ class TestClaudeCodeProvider(unittest.TestCase):
         self.assertIn("Scene 42", str(ctx.exception))
         self.assertIn("window.renderFrame", str(ctx.exception))
 
-        # Recorded calls must show the retry happened
         video_gen_calls = [c for c in self.fake.recorded_calls if c["agent"] == "video_gen"]
-        # 1 prepare + 1 initial generate + 1 retry = 3 calls
         self.assertEqual(len(video_gen_calls), 3)
 
     def test_missing_render_frame_recovers_on_retry(self):
         """If initial HTML lacks renderFrame but retry corrects it, generation succeeds."""
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Scientist")
         provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
 
-        # Call sequence for FakeLLM:
-        # 1. Invalid HTML
-        # 2. Valid HTML on retry
-        call_count = [0]
         original_call = self.fake.call
 
         def dynamic_call(agent, model, messages, expect_json=False):
             if agent == "video_gen":
-                call_count[0] += 1
-                # Check if it is a scene retry message (has assistant role in history)
                 has_assistant_msg = any(m.get("role") == "assistant" for m in messages)
                 if has_assistant_msg:
                     return json.dumps({"html": VALID_HTML}), 10, 10
-                else:
-                    return json.dumps({"html": "<html><body>Missing renderFrame</body></html>"}), 10, 10
+                return json.dumps({"html": "<html><body>Missing renderFrame</body></html>"}), 10, 10
             return original_call(agent, model, messages, expect_json=expect_json)
 
         self.fake.call = dynamic_call
@@ -237,7 +260,7 @@ class TestClaudeCodeProvider(unittest.TestCase):
     def test_design_kit_and_character_created_once_and_reused(self):
         """prepare() is executed once per run, writing kit files and reusing them."""
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Chef")
         run_ctx = {"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}
 
@@ -248,25 +271,22 @@ class TestClaudeCodeProvider(unittest.TestCase):
         self.assertTrue(kit_path.exists())
         self.assertTrue(svg_path.exists())
 
-        # Calling prepare again with existing files does not make another LLM call
         call_count_before = len(self.fake.recorded_calls)
-        provider2 = ClaudeCodeProvider()
+        provider2 = AICodeProvider()
         provider2.prepare(run_ctx=run_ctx, character=character)
         self.assertEqual(len(self.fake.recorded_calls), call_count_before)
 
     def test_character_slot_replaced_with_identical_content_across_two_scenes(self):
         """{{CHARACTER}} slot token is replaced with identical content across multiple scenes."""
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Friendly robot")
         run_ctx = {"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}
         provider.prepare(run_ctx=run_ctx, character=character)
 
-        # HTML template containing {{CHARACTER}} slot
         html_slot_scene1 = VALID_HTML.replace('<div id="box"></div>', '<div id="box">{{CHARACTER}}</div>')
         html_slot_scene2 = VALID_HTML.replace('<div id="box"></div>', '<div id="box" class="scene2">{{CHARACTER}}</div>')
 
-        # Generate scene 1
         self.fake.set_response("video_gen", {"html": html_slot_scene1})
         out1 = self.agent_dir / "clips" / "scene_1.mp4"
         provider.generate(
@@ -276,7 +296,6 @@ class TestClaudeCodeProvider(unittest.TestCase):
             target={"fps": 5, "duration_s": 2.0},
         )
 
-        # Generate scene 2
         self.fake.set_response("video_gen", {"html": html_slot_scene2})
         out2 = self.agent_dir / "clips" / "scene_2.mp4"
         provider.generate(
@@ -286,7 +305,6 @@ class TestClaudeCodeProvider(unittest.TestCase):
             target={"fps": 5, "duration_s": 2.0},
         )
 
-        # Verify saved scene HTML files
         scenes_dir = self.agent_dir / "scenes"
         html1_text = (scenes_dir / "1.html").read_text(encoding="utf-8")
         html2_text = (scenes_dir / "2.html").read_text(encoding="utf-8")
@@ -299,7 +317,7 @@ class TestClaudeCodeProvider(unittest.TestCase):
     def test_no_base64_or_svg_in_scene_prompt_messages(self):
         """Scene prompt messages contain character description and viewBox, but NO raw SVG or base64 bytes."""
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        provider = ClaudeCodeProvider()
+        provider = AICodeProvider()
         character = CharacterModel.build(description="Teal Visor Robot")
         run_ctx = {"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}
         provider.prepare(run_ctx=run_ctx, character=character)
@@ -313,7 +331,6 @@ class TestClaudeCodeProvider(unittest.TestCase):
             target={"fps": 5, "duration_s": 2.0},
         )
 
-        # Inspect recorded calls
         scene_calls = [c for c in self.fake.recorded_calls if any("Scene ID:" in m.get("content", "") for m in c.get("messages", []))]
         self.assertTrue(len(scene_calls) >= 1)
         for call in scene_calls:
@@ -322,7 +339,6 @@ class TestClaudeCodeProvider(unittest.TestCase):
                 self.assertNotIn("<svg", content)
                 self.assertNotIn("data:image", content)
                 self.assertNotIn("base64", content)
-            # Ensure character description and slot contract instruction are present
             user_msg = next(m["content"] for m in call["messages"] if m["role"] == "user")
             self.assertIn("Teal Visor Robot", user_msg)
             self.assertIn("{{CHARACTER}}", user_msg)
@@ -330,8 +346,7 @@ class TestClaudeCodeProvider(unittest.TestCase):
     def test_watchdog_fires_on_infinite_loop_render_frame(self):
         """Watchdog closes browser and terminates stuck renderFrame with clear 'render timed out' error."""
         self.fake.set_response("video_gen", VALID_DESIGN_KIT)
-        # Use a short timeout of 1.0 second for test speed
-        provider = ClaudeCodeProvider(render_timeout_s=1.0)
+        provider = AICodeProvider(render_timeout_s=1.0)
         character = CharacterModel.build(description="Robot")
         run_ctx = {"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}
         provider.prepare(run_ctx=run_ctx, character=character)
