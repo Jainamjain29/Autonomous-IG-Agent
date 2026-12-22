@@ -1,3 +1,4 @@
+"""Video Gen agent test suite."""
 from pathlib import Path
 
 _repo_subagent = str(Path(__file__).resolve().parents[3] / "agents" / Path(__file__).parent.name)
