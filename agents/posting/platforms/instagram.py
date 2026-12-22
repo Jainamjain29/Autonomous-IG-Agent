@@ -14,7 +14,12 @@ from core.platforms.base import PublishAdapter, PublishRecord
 
 
 class InstagramAdapter(PublishAdapter):
-    """Publishes Reels to Instagram using ngrok video tunnel and Instagram Graph API."""
+    """Publishes Reels to Instagram using ngrok video tunnel and Instagram Graph API.
+    
+    Always forces the ngrok + video_url path (publish_reel), completely ignoring any
+    PUBLISH_MODE setting in .env or database settings, as resumable upload is not
+    supported by Meta on Instagram Login tokens.
+    """
 
     def __init__(self):
         super().__init__(platform="instagram")

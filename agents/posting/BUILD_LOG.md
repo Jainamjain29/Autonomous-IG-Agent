@@ -70,6 +70,21 @@
 2. **PublishAdapter Method Signature**:
    - `core.platforms.base.PublishAdapter.publish(video_path: str, text: str, dry_run: bool = False)` only passes a single `text` parameter. Platforms like YouTube require separate `title` and `description` parameters. Handled via optional keyword arguments (`title`, `description`, `privacy`) in `YouTubeAdapter.publish()`.
 
+## Prompt 2: Review Fixes
+1. **Force ngrok for Instagram**:
+   - `InstagramAdapter` explicitly executes the ngrok + `video_url` tunnel workflow (`ig_service.publish_reel`), bypassing any `PUBLISH_MODE` setting in `.env` or database settings. Resumable upload (`publish_reel_local`) is never called, as Meta returns error 100 for resumable uploads on Instagram Login tokens.
+   - Added test `test_instagram_always_uses_ngrok_even_when_publish_mode_is_resumable` verifying ngrok tunnel is opened and `publish_reel_local` is never called even when `PUBLISH_MODE=resumable` is set in env and SQLite settings.
+   - Identified `tests/test_master_loop.py` as the legacy test printing `[publish] Sending to Instagram (PUBLISH_MODE=resumable)`; left unmodified as required.
+2. **Status Normalisation**:
+   - `PostingAgent` guarantees `posting/result.json` only contains canonical statuses: `published`, `failed`, `skipped`, `dry_run`.
+   - Core/adapter records returning `"ok"` are normalized to `"published"` before writing to `result.json`.
+   - Backward-compatibility: reading an existing `posting/result.json` containing `"ok"` is treated as `"published"` (skipping re-publish) and normalized to `"published"` in retained output.
+   - Updated `agents/posting/README.md` to remove `"ok"` from allowed written statuses, maintaining it only as a read-compatibility note.
+   - Added bidirectional tests `test_status_normalisation_adapter_ok_mapped_to_published` and `test_status_normalisation_legacy_ok_treated_as_published_and_normalized`.
+3. **Updated Test Count**:
+   - Posting tests: 28 unit tests (all passing).
+   - Full suite: 339 tests passing with 0 failures and 0 errors.
+
 ## Step 0: Stub Setup
 - Created package structure, contract documentation, and stub agent.
 - Output specification defined for `posting/result.json`.

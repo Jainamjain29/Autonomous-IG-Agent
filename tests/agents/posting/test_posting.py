@@ -11,8 +11,9 @@ from pathlib import Path
 from unittest import mock
 
 repo_root = str(Path(__file__).resolve().parents[3])
-if repo_root not in sys.path:
-    sys.path.insert(0, repo_root)
+if repo_root in sys.path:
+    sys.path.remove(repo_root)
+sys.path.insert(0, repo_root)
 
 import ig_service
 import tunnel
@@ -611,6 +612,108 @@ class TestPostingAgentSuite(unittest.TestCase):
                 "--platforms", "instagram",
             ])
             self.assertEqual(exit_code, 0)
+
+    # -------------------------------------------------------------
+    # 22. Instagram always uses ngrok even if PUBLISH_MODE=resumable
+    # -------------------------------------------------------------
+    @mock.patch("agents.posting.platforms.instagram.db.get_setting")
+    @mock.patch("agents.posting.platforms.instagram.tunnel.stop")
+    @mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url")
+    @mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4")
+    @mock.patch("agents.posting.platforms.instagram.tunnel.open_tunnel", return_value="https://tunnel.ngrok-free.app")
+    @mock.patch("agents.posting.platforms.instagram.tunnel.start_file_server")
+    @mock.patch("agents.posting.platforms.instagram.ig_service.get_config", return_value=("graph.instagram.com", "v26.0", "https://graph.instagram.com/v26.0"))
+    @mock.patch("agents.posting.platforms.instagram.ig_service._request", return_value={"permalink": "https://www.instagram.com/reel/Cxxxxxx/"})
+    @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", return_value="17999888777")
+    @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel_local")
+    def test_instagram_always_uses_ngrok_even_when_publish_mode_is_resumable(
+        self, mock_local, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_db
+    ):
+        # Set PUBLISH_MODE=resumable in env AND in mocked settings source
+        old_mode = os.environ.get("PUBLISH_MODE")
+        os.environ["PUBLISH_MODE"] = "resumable"
+        try:
+            mock_db.side_effect = lambda k: {
+                "META_ACCESS_TOKEN": "IGAA_test_token_123",
+                "IG_USER_ID": "17841440000",
+                "NGROK_AUTHTOKEN": "test_ngrok",
+                "PUBLISH_MODE": "resumable",
+            }.get(k)
+
+            fake_httpd = mock.Mock()
+            fake_httpd.server_address = ("127.0.0.1", 8080)
+            mock_srv.return_value = fake_httpd
+
+            adapter = InstagramAdapter()
+            rec = adapter.publish(str(self.video_path), "Always ngrok #test")
+
+            self.assertEqual(rec.status, "published")
+            self.assertEqual(rec.platform_post_id, "17999888777")
+            # Verify ngrok tunnel was started and used
+            mock_srv.assert_called_once_with(str(self.video_path))
+            mock_open.assert_called_once_with(8080)
+            mock_pub.assert_called_once_with(
+                video_url="https://tunnel.ngrok-free.app/final_video.mp4",
+                caption="Always ngrok #test",
+                publish=True,
+            )
+            # Verify resumable upload was NEVER called
+            mock_local.assert_not_called()
+        finally:
+            if old_mode is not None:
+                os.environ["PUBLISH_MODE"] = old_mode
+            else:
+                os.environ.pop("PUBLISH_MODE", None)
+
+    # -------------------------------------------------------------
+    # 23. Status normalisation: adapter 'ok' mapped to 'published'
+    # -------------------------------------------------------------
+    def test_status_normalisation_adapter_ok_mapped_to_published(self):
+        fake_ig = FakeAdapter("instagram", status="ok")
+        agent = PostingAgent(adapters={"instagram": fake_ig}, lock_path=self.lock_file)
+        res = agent.run(self._make_task())
+
+        self.assertEqual(res.status, "ok")
+        result_file = self.run_dir / "posting" / "result.json"
+        data = json.loads(result_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["posts"]), 1)
+        # Must be normalized to 'published' in result.json
+        self.assertEqual(data["posts"][0]["status"], "published")
+
+    # -------------------------------------------------------------
+    # 24. Status normalisation: legacy 'ok' read as published and normalized
+    # -------------------------------------------------------------
+    def test_status_normalisation_legacy_ok_treated_as_published_and_normalized(self):
+        posting_dir = self.run_dir / "posting"
+        posting_dir.mkdir(parents=True, exist_ok=True)
+        (posting_dir / "result.json").write_text(
+            json.dumps({
+                "posts": [
+                    {
+                        "platform": "instagram",
+                        "status": "ok",
+                        "platform_post_id": "legacy_post_1",
+                        "permalink": "https://instagram.com/reel/legacy",
+                        "error": None,
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        fake_ig = FakeAdapter("instagram", status="published")
+        agent = PostingAgent(adapters={"instagram": fake_ig}, lock_path=self.lock_file)
+        res = agent.run(self._make_task())
+
+        self.assertEqual(res.status, "ok")
+        # Must not re-publish (idempotent skip)
+        self.assertEqual(fake_ig.call_count, 0)
+
+        # Output in result.json must have normalized 'ok' to 'published'
+        data = json.loads((posting_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["posts"][0]["status"], "published")
+        self.assertEqual(data["posts"][0]["platform_post_id"], "legacy_post_1")
+
 
 
 

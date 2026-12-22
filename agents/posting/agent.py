@@ -181,8 +181,10 @@ class PostingAgent(BaseAgent):
         for p_name in selected_platforms:
             prev_entry = existing_posts_by_platform.get(p_name)
             if prev_entry and prev_entry.get("status") in ("published", "ok"):
-                # Retain published post exactly as is
-                posts_out.append(prev_entry)
+                # Retain published post, normalizing legacy 'ok' to 'published'
+                retained_entry = dict(prev_entry)
+                retained_entry["status"] = "published"
+                posts_out.append(retained_entry)
                 append_event(
                     run_dir,
                     "posting_platform_skipped_idempotent",
@@ -255,9 +257,10 @@ class PostingAgent(BaseAgent):
                             dry_run=effective_dry_run,
                         )
 
+                normalized_status = "published" if record.status == "ok" else record.status
                 post_entry = {
                     "platform": record.platform,
-                    "status": record.status,
+                    "status": normalized_status,
                     "platform_post_id": record.platform_post_id,
                     "permalink": record.permalink,
                     "error": record.error,
@@ -269,7 +272,7 @@ class PostingAgent(BaseAgent):
                     "posting_platform_result",
                     {
                         "platform": record.platform,
-                        "status": record.status,
+                        "status": normalized_status,
                         "platform_post_id": record.platform_post_id,
                         "permalink": record.permalink,
                         "error": record.error,

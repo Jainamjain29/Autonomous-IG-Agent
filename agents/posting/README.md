@@ -28,8 +28,10 @@ The Posting Agent takes an approved video and publishes it across target social 
 }
 ```
 
-#### Allowed Status Values
-- `published`: Post was successfully published to the platform (also accepts legacy `ok`).
+#### Allowed Status Values (Written to result.json)
+- `published`: Post was successfully published to the platform.
 - `failed`: Publish attempt failed for this platform.
 - `skipped`: Platform was skipped (e.g. not configured, such as missing credentials).
 - `dry_run`: Dry run validation succeeded; no network call or publishing performed.
+
+*Read compatibility*: When reading an existing `posting/result.json`, legacy status `ok` is treated as `published` (skipped as already published, never double-posted) and normalized to `published` in any updated output.
