@@ -16,18 +16,29 @@ if repo_root not in sys.path:
 
 from agents.content.agent import ContentAgent
 from agents.content.__main__ import main as cli_main
+from agents.content.prompts import (
+    build_character_prompt,
+    build_generate_prompt,
+    build_repair_prompt,
+    build_script_prompt,
+    build_system_prompt,
+    build_video_mode_prompt,
+)
 from agents.content.settings import (
     BRAND_HANDLE,
     BRAND_NAME,
     VISUAL_PROMPT_STYLE_SUFFIX,
 )
 from agents.content.validator import (
+    IG_HOOK_MAX_CHARS,
     clean_hashtags,
     compute_scene_duration,
     correct_brand_name,
+    ensure_visual_prompt_style,
     extract_and_strip_hashtags,
     narration_needs_more_than_8s,
     sanitize_youtube_text,
+    validate_plan,
 )
 from core.contracts import AgentTask, RunSpec
 from core.runfolder import create_run
@@ -774,6 +785,174 @@ class TestContentAgent(unittest.TestCase):
         self.assertNotIn(">", yt["title"])
         self.assertNotIn("<", yt["description"])
         self.assertNotIn(">", yt["description"])
+
+
+    # 25. Hook length > 125 chars fails validation with clear message naming 125
+    def test_ig_caption_first_line_over_125_fails_validation(self):
+        plan = _make_valid_plan()
+        long_hook = "A" * 140
+        plan["platform_text"]["instagram"]["caption"] = f"{long_hook}\n\nMore details here."
+        errors = validate_plan(plan, mode="generate")
+        self.assertTrue(errors, "Expected validation error for IG caption first line > 125 chars")
+        ig_errors = [e for e in errors if "Instagram caption first line" in e]
+        self.assertEqual(len(ig_errors), 1)
+        self.assertIn("140", ig_errors[0])
+        self.assertIn("125", ig_errors[0])
+
+        plan2 = _make_valid_plan()
+        plan2["caption"] = f"{'B' * 130}\n\nSecond line."
+        errors2 = validate_plan(plan2, mode="generate")
+        cap_errors = [e for e in errors2 if "Caption first line" in e]
+        self.assertEqual(len(cap_errors), 1)
+        self.assertIn("130", cap_errors[0])
+        self.assertIn("125", cap_errors[0])
+
+    # 26. Hook length == 125 chars passes validation
+    def test_ig_caption_first_line_exactly_125_passes_validation(self):
+        plan = _make_valid_plan()
+        exact_hook = "H" * IG_HOOK_MAX_CHARS
+        self.assertEqual(len(exact_hook), 125)
+        plan["caption"] = f"{exact_hook}\n\nFollow for more."
+        plan["platform_text"]["instagram"]["caption"] = f"{exact_hook}\n\nFollow for more."
+        errors = validate_plan(plan, mode="generate")
+        self.assertEqual(errors, [])
+
+    # 27. ContentAgent triggers exactly one repair call when hook > 125 chars and succeeds
+    def test_hook_over_125_triggers_exactly_one_repair_and_succeeds(self):
+        fake = FakeLLM.get_instance()
+        bad_plan = _make_valid_plan()
+        long_hook = "This opening Instagram caption hook is way too long and rambles on far past the maximum allowed limit of one hundred twenty five characters."
+        self.assertGreater(len(long_hook), 125)
+        bad_plan["caption"] = f"{long_hook}\n\nFull breakdown below."
+        bad_plan["platform_text"]["instagram"]["caption"] = f"{long_hook}\n\nFull breakdown below."
+
+        good_plan = _make_valid_plan()
+        short_hook = "This tool makes vertical videos in seconds."
+        self.assertLessEqual(len(short_hook), 125)
+        good_plan["caption"] = f"{short_hook}\n\nFull breakdown below."
+        good_plan["platform_text"]["instagram"]["caption"] = f"{short_hook}\n\nFull breakdown below."
+
+        calls = 0
+        captured_messages: List[List[Dict[str, str]]] = []
+
+        def scripted_call(agent, model, messages, expect_json=False):
+            nonlocal calls
+            calls += 1
+            captured_messages.append(messages)
+            if calls == 1:
+                return json.dumps(bad_plan), 10, 20
+            return json.dumps(good_plan), 10, 20
+
+        fake.call = scripted_call
+
+        spec = RunSpec(mode="generate", topic="Hook Repair Test")
+        _, run_dir, task = self._setup_run(spec)
+
+        agent = ContentAgent(provider="fake")
+        result = agent.run(task)
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(calls, 2)
+        repair_user_msg = captured_messages[1][-1]["content"]
+        self.assertIn("125", repair_user_msg)
+        self.assertIn(str(len(long_hook)), repair_user_msg)
+
+        with open(run_dir / "content" / "plan.json", "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        ig_first_line = saved["platform_text"]["instagram"]["caption"].split("\n", 1)[0].strip()
+        self.assertLessEqual(len(ig_first_line), 125)
+        self.assertEqual(ig_first_line, short_hook)
+
+    # 28. Script mode combines mismatch and hook length error in single repair prompt
+    def test_script_mode_mismatch_and_hook_error_both_in_repair_prompt(self):
+        user_script = "Robots will assist with household chores soon."
+        long_hook = "X" * 135
+        bad_plan = _make_valid_plan(script=user_script)
+        bad_plan["hook"] = "Robots will help soon."
+        bad_plan["scenes"] = [{"id": 1, "narration": "Robots will help soon.", "visual_prompt": "Robot visual.", "duration_hint_s": 4.0}]
+        bad_plan["caption"] = long_hook
+        bad_plan["platform_text"]["instagram"]["caption"] = long_hook
+
+        good_plan = _make_valid_plan(script=user_script)
+        good_plan["hook"] = user_script
+        good_plan["scenes"] = [{"id": 1, "narration": user_script, "visual_prompt": "Robot visual.", "duration_hint_s": 4.0}]
+        good_plan["caption"] = "Robots are coming home."
+        good_plan["platform_text"]["instagram"]["caption"] = "Robots are coming home."
+
+        fake = FakeLLM.get_instance()
+        calls = 0
+        captured_messages: List[List[Dict[str, str]]] = []
+
+        def scripted_call(agent, model, messages, expect_json=False):
+            nonlocal calls
+            calls += 1
+            captured_messages.append(messages)
+            if calls == 1:
+                return json.dumps(bad_plan), 10, 20
+            return json.dumps(good_plan), 10, 20
+
+        fake.call = scripted_call
+
+        spec = RunSpec(mode="script", script=user_script)
+        _, _, task = self._setup_run(spec)
+
+        agent = ContentAgent(provider="fake")
+        result = agent.run(task)
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(calls, 2)
+        repair_user_msg = captured_messages[1][-1]["content"]
+        self.assertIn("Script mismatch", repair_user_msg)
+        self.assertIn("125", repair_user_msg)
+        self.assertIn("135", repair_user_msg)
+
+    # 29. Prompt builders mention 125-char caption hook and natural spoken narration with no filler
+    def test_prompt_builders_include_hook_limit_and_spoken_narration(self):
+        sys_p = build_system_prompt().lower()
+        gen_p = build_generate_prompt("AI tools").lower()
+        scr_p = build_script_prompt("Short script here.").lower()
+        chr_p = build_character_prompt("AI tools", "Zeno the robot").lower()
+        vid_p = build_video_mode_prompt("Demo video").lower()
+        rep_p = build_repair_prompt(["some error"], "{}").lower()
+
+        for name, prompt in [
+            ("system", sys_p),
+            ("generate", gen_p),
+            ("script", scr_p),
+            ("character", chr_p),
+            ("video", vid_p),
+            ("repair", rep_p),
+        ]:
+            self.assertIn("125", prompt, f"{name} prompt missing 125-char hook limit")
+            self.assertIn("hook", prompt, f"{name} prompt missing hook requirement")
+
+        for name, prompt in [
+            ("system", sys_p),
+            ("generate", gen_p),
+            ("character", chr_p),
+            ("repair", rep_p),
+        ]:
+            self.assertIn("natural", prompt, f"{name} prompt missing 'natural' narration instruction")
+            self.assertIn("spoken", prompt, f"{name} prompt missing 'spoken' narration instruction")
+            self.assertIn("no filler", prompt, f"{name} prompt missing 'no filler' instruction")
+
+    # 30. Visual prompt style suffix is not clumsily double-appended when already covered
+    def test_visual_prompt_style_not_duplicated_when_vertical_and_no_text_present(self):
+        vp1 = "A silver robot holding a phone, vertical 9:16 composition, no on-screen text."
+        self.assertEqual(ensure_visual_prompt_style(vp1), vp1)
+
+        vp2 = "A silver robot holding a phone, vertical 9:16 composition, no readable on-screen text."
+        self.assertEqual(ensure_visual_prompt_style(vp2), vp2)
+
+        vp3 = "A silver robot holding a phone"
+        self.assertEqual(
+            ensure_visual_prompt_style(vp3),
+            f"A silver robot holding a phone. {VISUAL_PROMPT_STYLE_SUFFIX}",
+        )
+
+        # If only vertical 9:16 is present without no on-screen text, still append suffix
+        vp4 = "A vertical 9:16 shot of a glowing phone."
+        self.assertTrue(ensure_visual_prompt_style(vp4).endswith(VISUAL_PROMPT_STYLE_SUFFIX))
 
 
 if __name__ == "__main__":

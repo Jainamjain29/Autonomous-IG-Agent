@@ -15,7 +15,11 @@ if repo_root not in sys.path:
 import core.llm.gateway as gateway
 from core.testing import FakeLLM
 from agents.video_gen.providers import ai_code as ai_code_module
-from agents.video_gen.providers.ai_code import AICodeProvider
+from agents.video_gen.providers.ai_code import (
+    AICodeProvider,
+    has_requested_character,
+    validate_character_svg,
+)
 from agents.video_gen.providers.base import CharacterModel
 
 
@@ -375,6 +379,294 @@ class TestAICodeProvider(unittest.TestCase):
                 target={"fps": 5, "duration_s": 2.0},
             )
         self.assertIn("render timed out", str(ctx.exception).lower())
+
+    def test_has_requested_character_helper(self):
+        """has_requested_character is True only with non-empty description or reference_image/image_path."""
+        self.assertFalse(has_requested_character(None))
+        self.assertFalse(has_requested_character(CharacterModel.build(description="")))
+        self.assertFalse(has_requested_character(CharacterModel.build(description="   ")))
+        self.assertTrue(has_requested_character(CharacterModel.build(description="Friendly robot")))
+        self.assertTrue(has_requested_character(CharacterModel.build(description="", reference_image="/tmp/x.png")))
+        self.assertTrue(has_requested_character({"description": " ", "image_path": "/tmp/y.jpg"}))
+        self.assertFalse(has_requested_character({"description": " ", "image_path": "  "}))
+
+    def test_fix1_no_character_skips_svg_ignores_cache_and_strips_token(self):
+        """No requested character -> no character.svg, cached svg ignored, no {{CHARACTER}} in prompt, token stripped."""
+        # Pre-seed stale cached character.svg that MUST be ignored
+        stale_svg = self.agent_dir / "character.svg"
+        stale_svg.write_text("<svg viewBox='0 0 100 100'><text>STALE</text></svg>", encoding="utf-8")
+
+        kit_no_char = {
+            "palette": VALID_DESIGN_KIT["palette"],
+            "fonts": VALID_DESIGN_KIT["fonts"],
+            "background_style": "Warm paper texture",
+            "line_weight": "2px ink outline",
+            "lighting": "Soft diffused studio light",
+        }
+        self.fake.set_response("video_gen", kit_no_char)
+        provider = AICodeProvider()
+        character = CharacterModel.build(description="", reference_image=None)
+        run_ctx = {"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}
+        provider.prepare(run_ctx=run_ctx, character=character)
+
+        # Design kit prompt must NOT request character_svg or mention character
+        prep_calls = [c for c in self.fake.recorded_calls if c["agent"] == "video_gen"]
+        self.assertEqual(len(prep_calls), 1)
+        prep_text = "\n".join(m.get("content", "") for m in prep_calls[0]["messages"])
+        self.assertNotIn("character_svg", prep_text)
+        self.assertNotIn("character", prep_text.lower())
+
+        # Remove stale file check: provider MUST NOT have loaded it or generated a new one
+        self.assertEqual(provider.character_svg, "")
+        self.assertEqual(provider.character_slot_content, "")
+
+        # Also verify fresh dir does NOT create character.svg
+        fresh_agent_dir = self.run_dir / "fresh_video_gen"
+        fresh_agent_dir.mkdir(parents=True, exist_ok=True)
+        provider_fresh = AICodeProvider()
+        provider_fresh.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": fresh_agent_dir}, character=character)
+        self.assertFalse((fresh_agent_dir / "character.svg").exists())
+        self.assertTrue((fresh_agent_dir / "design_kit.json").exists())
+
+        # Scene HTML containing leftover {{CHARACTER}} must have it stripped and prompt must not mention it
+        html_with_leftover = VALID_HTML.replace('<div id="box"></div>', '<div id="box">{{CHARACTER}}</div>')
+        self.fake.set_response("video_gen", {"html": html_with_leftover})
+        out_mp4 = self.agent_dir / "clips" / "scene_nochar.mp4"
+        with mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+             mock.patch.object(ai_code_module, "probe_video", return_value=(2.0, 1080, 1920)):
+            provider.generate(
+                scene={"id": 1, "visual_prompt": "Abstract rising chart", "narration": "Growth accelerates"},
+                character=character,
+                out_path=out_mp4,
+            )
+
+        scene_html = (self.agent_dir / "scenes" / "1.html").read_text(encoding="utf-8")
+        self.assertNotIn("{{CHARACTER}}", scene_html)
+        self.assertNotIn("STALE", scene_html)
+
+        scene_calls = [c for c in self.fake.recorded_calls if any("Scene ID:" in m.get("content", "") for m in c.get("messages", []))]
+        self.assertEqual(len(scene_calls), 1)
+        scene_prompt = "\n".join(m.get("content", "") for m in scene_calls[0]["messages"])
+        self.assertNotIn("{{CHARACTER}}", scene_prompt)
+        self.assertNotIn("character", scene_prompt.lower())
+
+    def test_fix2_validate_character_svg_rules(self):
+        """validate_character_svg rejects invalid/model-sheet SVGs and accepts clean single-figure SVG."""
+        clean_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 400">'
+            '  <g id="character">'
+            '    <g id="head"><circle cx="100" cy="60" r="30" fill="#ffd"/></g>'
+            '    <g id="body"><path d="M80 95 L120 95 L125 260 L75 260 Z" fill="#3b82f6"/></g>'
+            '    <g id="arms"><rect x="55" y="100" width="20" height="110" fill="#ffd"/></g>'
+            '    <g id="legs"><rect x="82" y="260" width="14" height="120" fill="#1e293b"/></g>'
+            '  </g>'
+            '</svg>'
+        )
+        self.assertEqual(validate_character_svg(clean_svg), [])
+
+        # Tall narrow single-character path (>=85% height only, <85% width) should PASS
+        tall_path_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 400">'
+            '  <path d="M70 10 L130 10 L130 390 L70 390 Z" fill="#3b82f6"/>'
+            '</svg>'
+        )
+        self.assertEqual(validate_character_svg(tall_path_svg), [])
+
+        # Reject <text> and <tspan>
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><text>Hi</text></svg>'))
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><tspan>Hi</tspan></svg>'))
+
+        # Reject full-viewBox <rect> (numeric >=85% and "100%")
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><rect x="0" y="0" width="90" height="90" fill="#fff"/></svg>'))
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><rect width="100%" height="100%" fill="#fff"/></svg>'))
+
+        # Reject full-viewBox <path> (absolute and relative)
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><path d="M0 0 L95 0 L95 95 L0 95 Z" fill="#fff"/></svg>'))
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><path d="M5 5 h90 v90 h-90 z" fill="#fff"/></svg>'))
+
+        # Reject model-sheet / poster keywords
+        for bad_kw in ("model sheet", "swatch", "expression", "color palette", "spec-height", "turnaround", "grid", "panel"):
+            errs = validate_character_svg(f'<svg viewBox="0 0 100 100"><!-- {bad_kw} --><circle cx="50" cy="50" r="10"/></svg>')
+            self.assertTrue(errs, f"Expected keyword '{bad_kw}' to be rejected")
+
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><g id="swatch-1"><circle cx="50" cy="50" r="10"/></g></svg>'))
+        self.assertTrue(validate_character_svg('<svg viewBox="0 0 100 100"><title>Character Model Sheet</title><circle cx="50" cy="50" r="10"/></svg>'))
+
+        # Reject multiple top-level figure/pose/view/panel/head groups
+        multi_top_svg = (
+            '<svg viewBox="0 0 400 400">'
+            '  <g id="pose-1"><circle cx="50" cy="50" r="20"/><rect x="40" y="70" width="20" height="40"/></g>'
+            '  <g id="pose-2"><circle cx="200" cy="50" r="20"/><rect x="190" y="70" width="20" height="40"/></g>'
+            '</svg>'
+        )
+        self.assertTrue(validate_character_svg(multi_top_svg))
+
+        # Reject multiple head/expression groups inside a single wrapper group
+        multi_inner_svg = (
+            '<svg viewBox="0 0 400 400">'
+            '  <g id="character">'
+            '    <g id="head-1"><circle cx="50" cy="50" r="20"/></g>'
+            '    <g id="head-2"><circle cx="150" cy="50" r="20"/></g>'
+            '  </g>'
+            '</svg>'
+        )
+        self.assertTrue(validate_character_svg(multi_inner_svg))
+
+        # Reject invalid XML and non-svg root
+        self.assertTrue(validate_character_svg("<svg><broken>"))
+        self.assertTrue(validate_character_svg("<div>not svg</div>"))
+
+    def test_fix2_prepare_retries_once_on_invalid_svg_then_succeeds(self):
+        """prepare() retries once feeding validation errors back when character.svg fails validation."""
+        bad_svg = '<svg viewBox="0 0 100 100"><rect width="100%" height="100%" fill="#000"/><text>Sheet</text></svg>'
+        good_svg = '<svg viewBox="0 0 100 200"><g id="character"><circle cx="50" cy="40" r="20"/><rect x="35" y="65" width="30" height="90"/></g></svg>'
+
+        calls = []
+
+        class _Resp:
+            def __init__(self, data):
+                self.data = data
+                self.text = json.dumps(data)
+
+        def fake_complete(*args, **kwargs):
+            calls.append(kwargs)
+            svg = bad_svg if len(calls) == 1 else good_svg
+            return _Resp({**VALID_DESIGN_KIT, "character_svg": svg})
+
+        with mock.patch.object(ai_code_module, "complete", side_effect=fake_complete):
+            provider = AICodeProvider()
+            provider.prepare(
+                run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir},
+                character=CharacterModel.build(description="Hero"),
+            )
+
+        self.assertEqual(len(calls), 2)
+        retry_user_msg = calls[1]["messages"][-1]["content"]
+        self.assertIn("<text>", retry_user_msg)
+        self.assertIn("100%", retry_user_msg)
+        self.assertEqual((self.agent_dir / "character.svg").read_text(encoding="utf-8"), good_svg)
+
+    def test_fix2_prepare_raises_after_second_invalid_svg(self):
+        """prepare() raises RuntimeError with validation errors if retry SVG is still invalid."""
+        bad_svg = '<svg viewBox="0 0 100 100"><text>Still bad</text></svg>'
+        self.fake.set_response("video_gen", {**VALID_DESIGN_KIT, "character_svg": bad_svg})
+
+        provider = AICodeProvider()
+        with self.assertRaises(RuntimeError) as ctx:
+            provider.prepare(
+                run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir},
+                character=CharacterModel.build(description="Hero"),
+            )
+
+        self.assertIn("validation", str(ctx.exception).lower())
+        self.assertIn("<text>", str(ctx.exception))
+        self.assertFalse((self.agent_dir / "character.svg").exists())
+
+    def test_fix3_scene_prompt_art_direction_and_design_kit_cohesion(self):
+        """Scene prompt includes safe zones, text limits, 0.5s entrance, and design kit cohesion fields."""
+        custom_kit = {
+            **VALID_DESIGN_KIT,
+            "background_style": "Matte charcoal blueprint grid",
+            "line_weight": "4px bold monoline",
+            "lighting": "Dramatic neon rim light",
+        }
+        self.fake.set_response("video_gen", custom_kit)
+        provider = AICodeProvider()
+        character = CharacterModel.build(description="Engineer")
+        provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
+
+        saved_kit = json.loads((self.agent_dir / "design_kit.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_kit["background_style"], "Matte charcoal blueprint grid")
+        self.assertEqual(saved_kit["line_weight"], "4px bold monoline")
+        self.assertEqual(saved_kit["lighting"], "Dramatic neon rim light")
+
+        self.fake.set_response("video_gen", {"html": VALID_HTML})
+        with mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+             mock.patch.object(ai_code_module, "probe_video", return_value=(3.0, 1080, 1920)):
+            provider.generate(
+                scene={"id": 1, "visual_prompt": "Gear turning", "narration": "Momentum builds"},
+                character=character,
+                out_path=self.agent_dir / "clips" / "scene_art.mp4",
+            )
+
+        scene_calls = [c for c in self.fake.recorded_calls if any("Scene ID:" in m.get("content", "") for m in c.get("messages", []))]
+        full_prompt = "\n".join(m.get("content", "") for m in scene_calls[0]["messages"])
+        for expected in (
+            "y=270",
+            "y=1080",
+            "y=1250",
+            "65 px",
+            "120 px",
+            "4 words",
+            "64 px",
+            "0.5 s",
+            "Matte charcoal blueprint grid",
+            "4px bold monoline",
+            "Dramatic neon rim light",
+        ):
+            self.assertIn(expected, full_prompt)
+
+    def test_fix7_jpeg95_mjpeg_pipe_and_scene_timings(self):
+        """_render_html_to_mp4 captures JPEG quality=95 and pipes -vcodec mjpeg to FFmpeg; timings recorded."""
+        html_file = self.agent_dir / "scenes" / "jpeg_test.html"
+        html_file.parent.mkdir(parents=True, exist_ok=True)
+        html_file.write_text(VALID_HTML, encoding="utf-8")
+        out_mp4 = self.agent_dir / "clips" / "jpeg_test.mp4"
+
+        mock_page = mock.MagicMock()
+        mock_page.evaluate.side_effect = [True, None, None]
+        mock_page.screenshot.return_value = b"\xff\xd8\xff\xe0fakejpeg"
+
+        mock_browser = mock.MagicMock()
+        mock_browser.new_page.return_value = mock_page
+
+        mock_pw = mock.MagicMock()
+        mock_pw.chromium.launch.return_value = mock_browser
+
+        mock_pw_cm = mock.MagicMock()
+        mock_pw_cm.__enter__.return_value = mock_pw
+        mock_pw_cm.__exit__.return_value = False
+
+        mock_proc = mock.MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.poll.return_value = 0
+
+        provider = AICodeProvider()
+        with mock.patch.object(ai_code_module, "sync_playwright", return_value=mock_pw_cm), \
+             mock.patch.object(ai_code_module.subprocess, "Popen", return_value=mock_proc) as mock_popen:
+            provider._render_html_to_mp4(
+                html_path=html_file,
+                out_path=out_mp4,
+                duration_s=1.0,
+                fps=2,
+                width=1080,
+                height=1920,
+            )
+
+        mock_page.screenshot.assert_called_with(type="jpeg", quality=95)
+        self.assertEqual(mock_page.screenshot.call_count, 2)
+        ffmpeg_cmd = mock_popen.call_args[0][0]
+        vcodec_idx = ffmpeg_cmd.index("-vcodec")
+        self.assertEqual(ffmpeg_cmd[vcodec_idx + 1], "mjpeg")
+
+        # Verify timings dictionary populated by _generate_html_with_retry
+        self.fake.set_response("video_gen", VALID_DESIGN_KIT)
+        character = CharacterModel.build(description="Timer bot")
+        provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
+        self.fake.set_response("video_gen", {"html": VALID_HTML})
+        with mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+             mock.patch.object(ai_code_module, "probe_video", return_value=(2.0, 1080, 1920)):
+            provider.generate(
+                scene={"id": "timed_1", "visual_prompt": "Clock", "narration": "Tick tock"},
+                character=character,
+                out_path=self.agent_dir / "clips" / "timed_1.mp4",
+            )
+        self.assertIn("timed_1", provider.last_scene_timings)
+        timing = provider.last_scene_timings["timed_1"]
+        self.assertIn("llm_time_s", timing)
+        self.assertIn("render_time_s", timing)
+        self.assertGreaterEqual(timing["llm_time_s"], 0.0)
+        self.assertGreaterEqual(timing["render_time_s"], 0.0)
 
 
 if __name__ == "__main__":

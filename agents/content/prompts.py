@@ -29,10 +29,12 @@ def build_system_prompt(brand_voice: str = DEFAULT_BRAND_VOICE, language: str = 
         f"General Requirements:\n"
         f"- Target video length: between {int(TARGET_LENGTH_MIN_S)}s and {int(TARGET_LENGTH_MAX_S)}s (for generate/character modes).\n"
         f"- Scene count: {SCENE_COUNT_MIN} to {SCENE_COUNT_MAX} scenes.\n"
+        f"- Narration style: Narration must be natural and spoken, with no filler (direct, conversational sentences people actually say aloud).\n"
         f"- Narration length per scene: Keep each scene concise (maximum ~18 words per scene, approximately 3–7 seconds of speech).\n"
         f"- Scene duration_hint_s: {int(SCENE_DURATION_MIN_S)}s to {int(SCENE_DURATION_MAX_S)}s per scene.\n"
         f"- Scene IDs must start at 1 and increment by 1 (1, 2, 3...).\n"
         f"- Hook must match the first spoken line of narration (scene 1 narration).\n"
+        f"- Caption hook (hard requirement): The first line of the Instagram caption (and `caption`) must be a hook of at most 125 characters.\n"
         f"- Output up to {IG_MAX_HASHTAGS} relevant hashtags.\n"
         f"- Do NOT include hashtags directly inside the caption text (code will place them).\n"
         f"- Do NOT use '<' or '>' characters in YouTube title or description.\n"
@@ -50,12 +52,12 @@ def build_generate_prompt(topic: str) -> str:
         f"1. Hook: Write a compelling first spoken sentence that grabs attention immediately.\n"
         f"2. Script: Full narration text consisting of all scenes joined together.\n"
         f"3. Scenes: 4 to 8 sequential scenes. Each scene has id (integer starting at 1), "
-        f"narration (spoken line, maximum ~18 words per scene), visual_prompt (descriptive prompt for AI video generation: "
+        f"narration (natural and spoken with no filler, direct conversational sentences, maximum ~18 words per scene), visual_prompt (descriptive prompt for AI video generation: "
         f"one clear centered subject, vertical composition, no readable on-screen text, logos, or split screens), "
         f"and duration_hint_s (3.0 to 8.0, summing to 30-60s).\n"
-        f"4. Caption: Engaging description for social media without hashtags.\n"
+        f"4. Caption: Engaging description for social media without hashtags. First line must be a hook of at most 125 characters (hard requirement).\n"
         f"5. Hashtags: Up to 5 relevant hashtags.\n"
-        f"6. Platform Text: Instagram caption, YouTube title (<= 100 chars, no < or >) and description (<= 5000 chars, no < or >)."
+        f"6. Platform Text: Instagram caption (first line must be a hook of at most 125 characters), YouTube title (<= 100 chars, no < or >) and description (<= 5000 chars, no < or >)."
     )
 
 
@@ -74,7 +76,7 @@ def build_script_prompt(script: str, topic: Optional[str] = None) -> str:
         f"2. Hook must be the first spoken line (scene 1 narration).\n"
         f"3. Write rich, descriptive visual_prompt for each scene (one clear centered subject, vertical 9:16 composition, "
         f"no readable on-screen text, logos, or split screens).\n"
-        f"4. Write title, caption, hashtags (up to 5), and platform_text (Instagram and YouTube)."
+        f"4. Write title, caption (first line must be a hook of at most 125 characters), hashtags (up to 5), and platform_text (Instagram caption first line <= 125 characters, and YouTube)."
     )
 
 
@@ -87,7 +89,8 @@ def build_character_prompt(topic: str, character_desc: str) -> str:
         f"visual_prompt of EVERY single scene so that the character remains visually consistent throughout the video.\n\n"
         f"Visual Prompt Rules: One clear centered subject, vertical 9:16 composition, no readable on-screen text, "
         f"letters, logos, or split screens.\n"
-        f"Narration Rules: Maximum ~18 words per scene.\n\n"
+        f"Narration Rules: Narration must be natural and spoken, with no filler (direct, conversational sentences people actually say aloud). Maximum ~18 words per scene.\n"
+        f"Caption Rule (hard requirement): The first line of `caption` and the Instagram caption must be a hook of at most 125 characters.\n\n"
         f"Generate the full video plan with 4 to 8 scenes, matching hook, durations 3.0 to 8.0s each (summing 30-60s), "
         f"caption, hashtags, and platform text."
     )
@@ -104,7 +107,7 @@ def build_video_mode_prompt(topic: Optional[str] = None, description: Optional[s
         f"Requirements:\n"
         f"- scenes MUST be an empty array []\n"
         f"- script MUST be an empty string \"\"\n"
-        f"- Provide a catchy title, hook, engaging caption based strictly on given facts, up to 5 hashtags, and platform_text for Instagram and YouTube.\n"
+        f"- Provide a catchy title, hook, engaging caption based strictly on given facts (first line must be a hook of at most 125 characters), up to 5 hashtags, and platform_text for Instagram (first line <= 125 characters) and YouTube.\n"
         f"- YouTube title <= 100 chars, description <= 5000 chars, no '<' or '>' characters."
     )
 
@@ -116,7 +119,9 @@ def build_repair_prompt(errors: List[str], raw_text: str) -> str:
         f"Your previous output failed validation with the following errors:\n"
         f"{error_list}\n\n"
         f"Please fix all the errors listed above and return a completely valid JSON plan.\n"
-        f"Remember: max ~18 words per scene narration (under 8s speech), no readable text or split screens in visual prompts.\n"
+        f"Remember: the first line of caption and Instagram caption must be a hook of at most 125 characters, "
+        f"narration must be natural and spoken with no filler (max ~18 words per scene, under 8s speech), "
+        f"and no readable text or split screens in visual prompts.\n"
         f"Previous output was:\n{raw_text}"
     )
 

@@ -14,6 +14,7 @@ from agents.qc.checks.video import (
     check_duration,
     check_file_size,
     check_resolution,
+    check_scene_freeze,
     check_video_readable,
 )
 from agents.qc.probe import ProbeData
@@ -240,6 +241,37 @@ class TestVideoChecks(unittest.TestCase):
         res = check_file_size(probe_301mb, platforms=["instagram"])[0]
         self.assertFalse(res["passed"])
         self.assertEqual(res["severity"], "blocker")
+
+    def test_scene_freeze_check(self):
+        # Empty / missing freeze_s passes as warn
+        res_empty = check_scene_freeze([])
+        self.assertEqual(res_empty["name"], "video_scene_freeze")
+        self.assertTrue(res_empty["passed"])
+        self.assertEqual(res_empty["severity"], "warn")
+
+        res_no_data = check_scene_freeze([{"scene_id": 1, "start_s": 0.0, "end_s": 2.0}])
+        self.assertTrue(res_no_data["passed"])
+        self.assertEqual(res_no_data["severity"], "warn")
+
+        # Exactly 0.3s and below passes
+        res_ok = check_scene_freeze([
+            {"scene_id": 1, "freeze_s": 0.0},
+            {"scene_id": 2, "freeze_s": 0.3},
+        ])
+        self.assertTrue(res_ok["passed"])
+        self.assertEqual(res_ok["severity"], "warn")
+
+        # > 0.3s warns (passed=False, severity=warn) and names offending scenes
+        res_warn = check_scene_freeze([
+            {"scene_id": 1, "freeze_s": 0.2},
+            {"scene_id": 2, "freeze_s": 0.85},
+            {"scene_id": 3, "freeze_s": 0.45},
+        ])
+        self.assertEqual(res_warn["name"], "video_scene_freeze")
+        self.assertFalse(res_warn["passed"])
+        self.assertEqual(res_warn["severity"], "warn")
+        self.assertIn("Scene 2 frozen for 0.85s (> 0.30s)", res_warn["detail"])
+        self.assertIn("Scene 3 frozen for 0.45s (> 0.30s)", res_warn["detail"])
 
 
 if __name__ == "__main__":

@@ -365,3 +365,55 @@ def check_file_size(probe: ProbeData, platforms: List[str]) -> List[Dict[str, An
                 "detail": f"File size {mb:.1f} MB exceeds Instagram 300 MB limit",
             })
     return checks
+
+
+def check_scene_freeze(
+    scene_timings: List[Dict[str, Any]],
+    threshold_s: float = 0.3,
+) -> Dict[str, Any]:
+    """W: warn if any scene holds a frozen last frame longer than threshold_s."""
+    if not scene_timings:
+        return {
+            "name": "video_scene_freeze",
+            "passed": True,
+            "severity": "warn",
+            "detail": "No scene freeze data available",
+        }
+
+    has_freeze_data = False
+    offending: List[str] = []
+
+    for st in scene_timings:
+        if "freeze_s" not in st or st.get("freeze_s") is None:
+            continue
+        has_freeze_data = True
+        try:
+            freeze_s = float(st["freeze_s"])
+        except (TypeError, ValueError):
+            continue
+        if freeze_s > threshold_s:
+            sid = st.get("scene_id", "unknown")
+            offending.append(f"Scene {sid} frozen for {freeze_s:.2f}s (> {threshold_s:.2f}s)")
+
+    if not has_freeze_data:
+        return {
+            "name": "video_scene_freeze",
+            "passed": True,
+            "severity": "warn",
+            "detail": "No scene freeze data available",
+        }
+
+    if offending:
+        return {
+            "name": "video_scene_freeze",
+            "passed": False,
+            "severity": "warn",
+            "detail": "; ".join(offending),
+        }
+
+    return {
+        "name": "video_scene_freeze",
+        "passed": True,
+        "severity": "warn",
+        "detail": f"All scenes within freeze threshold (<= {threshold_s:.2f}s)",
+    }

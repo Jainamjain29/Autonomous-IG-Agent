@@ -16,7 +16,11 @@ from core.contracts import AgentTask, RunSpec
 from core.runfolder import create_run
 from core.testing import make_tiny_mp4
 from agents.video_gen.agent import VideoGenAgent
-from agents.video_gen.defaults import DEFAULT_PROVIDER
+from agents.video_gen.defaults import (
+    DEFAULT_CLIP_DURATION_S,
+    DEFAULT_PROVIDER,
+    estimate_ai_code_duration_s,
+)
 from agents.video_gen.providers import get_provider, list_providers
 from agents.video_gen.providers.ai_code import AICodeProvider
 from agents.video_gen.providers.base import (
@@ -640,6 +644,136 @@ class TestVideoGenAgent(unittest.TestCase):
         clips_data = json.loads(Path(res.outputs["clips"]).read_text(encoding="utf-8"))
         self.assertEqual(len(clips_data["clips"]), 8)
         self.assertAlmostEqual(clips_data["spent_usd"], round(9 * 0.21, 4))
+
+    def test_fix6_estimate_ai_code_duration_formula_and_clamping(self):
+        """estimate_ai_code_duration_s computes words*0.5+0.7 clamped to [3.0, 15.0]; empty falls back to 5.0."""
+        self.assertEqual(estimate_ai_code_duration_s(""), DEFAULT_CLIP_DURATION_S)
+        self.assertEqual(estimate_ai_code_duration_s("   "), DEFAULT_CLIP_DURATION_S)
+        self.assertEqual(estimate_ai_code_duration_s("One word"), 3.0)  # 2*0.5+0.7 = 1.7 -> 3.0
+        self.assertEqual(estimate_ai_code_duration_s(" ".join(["w"] * 10)), 5.7)  # 10*0.5+0.7 = 5.7
+        self.assertEqual(estimate_ai_code_duration_s(" ".join(["w"] * 40)), 15.0)  # 20.7 -> 15.0
+
+    def test_fix6_agent_uses_duration_estimate_only_for_ai_code(self):
+        """agent.py sets target.duration_s from narration for ai_code, leaving google_video unchanged."""
+        scenes = [
+            {"id": 1, "visual_prompt": "P1", "narration": "one two three four five six seven eight", "duration_hint_s": 2.0},
+            {"id": 2, "visual_prompt": "P2", "narration": "", "duration_hint_s": 6.0},
+        ]
+        captured_ai_targets = {}
+
+        fake_ai = mock.MagicMock()
+        fake_ai.name = "ai_code"
+        fake_ai.last_scene_timings = {}
+        fake_ai.prepare.return_value = None
+
+        def fake_ai_gen(scene, character, out_path, target=None):
+            captured_ai_targets[scene["id"]] = dict(target or {})
+            make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+            return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "ai_code")
+
+        fake_ai.generate.side_effect = fake_ai_gen
+
+        task_ai = self._setup_run(scenes=scenes, provider=None, video_engine="ai_code")
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=fake_ai), \
+             mock.patch("agents.video_gen.agent.probe_video", return_value=(4.7, 1080, 1920)):
+            res_ai = VideoGenAgent().run(task_ai)
+
+        self.assertEqual(res_ai.status, "ok")
+        self.assertEqual(captured_ai_targets[1], {"duration_s": 4.7})  # 8 * 0.5 + 0.7 = 4.7
+        self.assertEqual(captured_ai_targets[2], {})  # empty narration leaves target untouched
+
+        # google_video target must remain completely unchanged ({})
+        captured_gv_targets = {}
+        gv = GoogleVideoProvider()
+
+        def fake_gv_gen(scene, character, out_path, target=None):
+            captured_gv_targets[scene["id"]] = dict(target or {})
+            make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+            return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "google_video")
+
+        task_gv = self._setup_run(scenes=scenes[:1], provider=None, video_engine="google_video")
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=gv), \
+             mock.patch.object(gv, "prepare"), \
+             mock.patch.object(gv, "generate", side_effect=fake_gv_gen), \
+             mock.patch("agents.video_gen.agent.probe_video", return_value=(2.0, 1080, 1920)):
+            res_gv = VideoGenAgent().run(task_gv)
+
+        self.assertEqual(res_gv.status, "ok")
+        self.assertEqual(captured_gv_targets[1], {})
+
+    def test_fix7_parallel_ai_code_preserves_order_and_logs_timings(self):
+        """ai_code renders up to 2 scenes in parallel on >=2 CPUs, preserves order, and logs timings."""
+        import threading
+        import time
+
+        scenes = [
+            {"id": "s1", "visual_prompt": "One", "narration": "First scene text", "duration_hint_s": 2.0},
+            {"id": "s2", "visual_prompt": "Two", "narration": "Second scene text", "duration_hint_s": 2.0},
+            {"id": "s3", "visual_prompt": "Three", "narration": "Third scene text", "duration_hint_s": 2.0},
+        ]
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        class ParallelFakeAICode(VideoProvider):
+            def __init__(self):
+                super().__init__(name="ai_code")
+                self.last_scene_timings = {}
+                self._timings_lock = threading.Lock()
+
+            def prepare(self, run_ctx, character):
+                pass
+
+            def generate(self, scene, character, out_path, target=None):
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    if active > max_active:
+                        max_active = active
+                try:
+                    # s1 finishes slower than s2 so completion order differs from input order
+                    time.sleep(0.12 if scene["id"] == "s1" else 0.04)
+                    make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+                    with self._timings_lock:
+                        self.last_scene_timings[scene["id"]] = {
+                            "llm_time_s": 0.123,
+                            "render_time_s": 0.456,
+                        }
+                    return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "ai_code")
+                finally:
+                    with lock:
+                        active -= 1
+
+        engine = ParallelFakeAICode()
+        task = self._setup_run(scenes=scenes, provider=None, video_engine="ai_code")
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=engine), \
+             mock.patch("agents.video_gen.agent.os.cpu_count", return_value=4), \
+             mock.patch("agents.video_gen.agent.probe_video", return_value=(2.0, 1080, 1920)):
+            res = VideoGenAgent().run(task)
+
+        self.assertEqual(res.status, "ok", msg=res.error)
+        self.assertEqual(max_active, 2)
+
+        clips_data = json.loads(Path(res.outputs["clips"]).read_text(encoding="utf-8"))
+        self.assertEqual([c["scene_id"] for c in clips_data["clips"]], ["s1", "s2", "s3"])
+        for clip in clips_data["clips"]:
+            self.assertEqual(clip["llm_time_s"], 0.123)
+            self.assertEqual(clip["render_time_s"], 0.456)
+
+        events_path = Path(task.run_dir) / "events.jsonl"
+        self.assertTrue(events_path.is_file())
+        created_events = [
+            json.loads(line)
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line).get("event") == "video_gen_clip_created"
+        ]
+        self.assertEqual(len(created_events), 3)
+        for ev in created_events:
+            self.assertEqual(ev["data"]["llm_time_s"], 0.123)
+            self.assertEqual(ev["data"]["render_time_s"], 0.456)
 
 
 if __name__ == "__main__":

@@ -189,7 +189,7 @@ def _build_script_plan(scene1_text: str, scene2_text: str, dur1: float, dur2: fl
     """Build a QC-compliant content plan dictionary matching ContentAgent schema."""
     full_script = f"{scene1_text} {scene2_text}"
     base_caption = (
-        "Compact magnetic charging makes everyday carry cleaner and faster. "
+        "Compact magnetic charging makes everyday carry cleaner and faster.\n"
         "Here is how this pocket-sized charger streamlines your desk and travel kit."
     )
     hashtags = ["#TechExplained", "#Gadgets", "#StreamOvate", "#Shorts"]

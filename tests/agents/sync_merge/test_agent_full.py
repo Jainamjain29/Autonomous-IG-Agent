@@ -141,6 +141,12 @@ class TestSyncMergeAgentIntegration(unittest.TestCase):
         self.assertEqual(scene_timings[1]["scene_id"], 2)
         self.assertEqual(scene_timings[1]["start_s"], scene_timings[0]["end_s"])
         self.assertAlmostEqual(scene_timings[1]["end_s"], out_json["duration_s"], delta=0.1)
+        for st in scene_timings:
+            for k in ("clip_duration_s", "target_duration_s", "slow_factor", "freeze_s"):
+                self.assertIn(k, st)
+        self.assertGreater(scene_timings[0]["freeze_s"], 0.3)
+        self.assertEqual(scene_timings[1]["freeze_s"], 0.0)
+        self.assertEqual(scene_timings[1]["slow_factor"], 1.0)
 
         # 7. Check final video stream metadata via ffprobe
         cmd = [

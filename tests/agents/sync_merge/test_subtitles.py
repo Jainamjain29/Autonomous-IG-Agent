@@ -3,14 +3,17 @@ import unittest
 
 from agents.sync_merge.subtitles import (
     FakeTranscriber,
+    SubtitleChunk,
     TimedWord,
     WhisperTranscriber,
+    align_words_to_script,
     clamp_words_to_scene,
     chunk_scene_words,
     format_ass_timestamp,
     format_srt_timestamp,
     generate_ass_content,
     generate_srt_content,
+    hold_chunk_gaps,
 )
 
 
@@ -79,17 +82,133 @@ class TestSubtitles(unittest.TestCase):
         srt = generate_srt_content(chunks)
         self.assertIn("1\n00:00:00,000 --> 00:00:01,200\nBuild fast reels.\n", srt)
 
-        # 2. ASS output with word-level highlight tags
+        # 2. ASS output with word-level highlight tags and Instagram-safe style
         ass = generate_ass_content(chunks)
         self.assertIn("[Script Info]", ass)
         self.assertIn("PlayResX: 1080", ass)
         self.assertIn("PlayResY: 1920", ass)
-        self.assertIn("Style: Default,Arial,52", ass)
+        self.assertIn("WrapStyle: 0", ass)
         self.assertIn("Alignment, MarginL, MarginR, MarginV", ass)
+
+        style_line = next(l for l in ass.splitlines() if l.startswith("Style: Default,"))
+        fields = style_line.split(",")
+        self.assertEqual(fields[2], "72")    # Fontsize
+        self.assertEqual(fields[7], "-1")    # Bold
+        self.assertGreaterEqual(int(fields[16]), 5)  # Outline
+        self.assertEqual(fields[17], "2")    # Shadow
+        self.assertEqual(fields[18], "2")    # Alignment
+        self.assertEqual(fields[19], "65")   # MarginL
+        self.assertEqual(fields[20], "120")  # MarginR
+        self.assertEqual(fields[21], "680")  # MarginV
+
         # Verify highlight tags present
         self.assertIn(r"{\c&H00FFFF&}Build{\c&HFFFFFF&} fast reels.", ass)
         self.assertIn(r"Build {\c&H00FFFF&}fast{\c&HFFFFFF&} reels.", ass)
         self.assertIn(r"Build fast {\c&H00FFFF&}reels.{\c&HFFFFFF&}", ass)
+
+    def test_ass_enforces_max_two_lines_for_long_chunk(self):
+        words = [
+            TimedWord("StreamOvate", 0.0, 0.4),
+            TimedWord("automatically", 0.4, 0.8),
+            TimedWord("generates", 0.8, 1.2),
+            TimedWord("workflows", 1.2, 1.6),
+        ]
+        chunks = chunk_scene_words(words, scene_id=1)
+        ass = generate_ass_content(chunks)
+        dialogue_lines = [l for l in ass.splitlines() if l.startswith("Dialogue:")]
+        self.assertEqual(len(dialogue_lines), 4)
+        for dl in dialogue_lines:
+            text_field = dl.split(",,", 2)[-1]
+            # Must split cleanly into exactly 2 lines (one \N)
+            self.assertEqual(text_field.count(r"\N"), 1, f"Expected max 2 lines in: {text_field}")
+
+    def test_hold_chunk_gaps(self):
+        chunks = [
+            SubtitleChunk(
+                chunk_index=1,
+                scene_id=1,
+                words=[TimedWord("One", 0.0, 0.4)],
+                start_s=0.0,
+                end_s=0.4,
+                text="One",
+            ),
+            # Gap from 0.4 to 1.0 = 0.6s (< 1.0s) -> should extend chunk 1 to 1.0
+            SubtitleChunk(
+                chunk_index=2,
+                scene_id=1,
+                words=[TimedWord("Two", 1.0, 1.4)],
+                start_s=1.0,
+                end_s=1.4,
+                text="Two",
+            ),
+            # Gap from 1.4 to 2.6 = 1.2s (>= 1.0s) -> should NOT extend chunk 2
+            SubtitleChunk(
+                chunk_index=3,
+                scene_id=1,
+                words=[TimedWord("Three", 2.6, 3.0)],
+                start_s=2.6,
+                end_s=3.0,
+                text="Three",
+            ),
+            # Last chunk of scene 1 ends at 3.0, scene 1 ends at 4.0 -> hold to 4.0
+            SubtitleChunk(
+                chunk_index=4,
+                scene_id=2,
+                words=[TimedWord("Four", 4.0, 4.5)],
+                start_s=4.0,
+                end_s=4.5,
+                text="Four",
+            ),
+            # Scene 2 ends at 5.2 -> hold chunk 4 to 5.2
+        ]
+        scene_timings = [
+            {"scene_id": 1, "start_s": 0.0, "end_s": 4.0},
+            {"scene_id": 2, "start_s": 4.0, "end_s": 5.2},
+        ]
+
+        held = hold_chunk_gaps(chunks, scene_timings, max_gap_s=1.0)
+        self.assertEqual(len(held), 4)
+        self.assertEqual(held[0].end_s, 1.0)   # extended (< 1.0s gap)
+        self.assertEqual(held[1].end_s, 1.4)   # untouched (>= 1.0s gap)
+        self.assertEqual(held[2].end_s, 4.0)   # last cue of scene 1 held to scene end
+        self.assertEqual(held[3].end_s, 5.2)   # last cue of scene 2 held to scene end
+
+        # Verify no overlap anywhere
+        for i in range(len(held) - 1):
+            self.assertLessEqual(held[i].end_s, held[i + 1].start_s)
+
+    def test_align_words_to_script_compound_and_interpolation(self):
+        # Compound split + casing/punctuation
+        whisper_words = [
+            TimedWord("stream", 0.1, 0.4),
+            TimedWord("ovate", 0.4, 0.7),
+            TimedWord("ai", 0.8, 1.1),
+        ]
+        aligned = align_words_to_script(whisper_words, "StreamOvate AI!")
+        self.assertEqual([w.word for w in aligned], ["StreamOvate", "AI!"])
+        self.assertAlmostEqual(aligned[0].start_s, 0.1, places=3)
+        self.assertAlmostEqual(aligned[0].end_s, 0.7, places=3)
+        self.assertAlmostEqual(aligned[1].start_s, 0.8, places=3)
+        self.assertAlmostEqual(aligned[1].end_s, 1.1, places=3)
+
+        # Missed script word gets interpolated evenly between neighbors
+        whisper_missed = [
+            TimedWord("hello", 0.0, 0.3),
+            TimedWord("world", 0.9, 1.2),
+        ]
+        aligned_missed = align_words_to_script(whisper_missed, "Hello amazing world")
+        self.assertEqual([w.word for w in aligned_missed], ["Hello", "amazing", "world"])
+        self.assertAlmostEqual(aligned_missed[1].start_s, 0.3, places=3)
+        self.assertAlmostEqual(aligned_missed[1].end_s, 0.9, places=3)
+        self.assertAlmostEqual(aligned_missed[2].start_s, 0.9, places=3)
+        self.assertAlmostEqual(aligned_missed[2].end_s, 1.2, places=3)
+
+        # Monotonic non-negative check
+        prev_end = 0.0
+        for w in aligned_missed:
+            self.assertGreaterEqual(w.start_s, prev_end)
+            self.assertGreaterEqual(w.end_s, w.start_s)
+            prev_end = w.end_s
 
     def test_whisper_transcriber_lazy_load(self):
         wt = WhisperTranscriber()

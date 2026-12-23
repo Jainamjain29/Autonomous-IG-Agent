@@ -20,6 +20,7 @@ from agents.qc.checks.video import (
     check_duration,
     check_file_size,
     check_resolution,
+    check_scene_freeze,
     check_video_readable,
 )
 from agents.qc.critic import run_advisory_critic
@@ -148,6 +149,8 @@ class QCAgent(BaseAgent):
             probe.duration_s,
             is_existing_video=is_existing_video,
         ))
+        if not is_existing_video:
+            all_checks.append(check_scene_freeze(scene_timings))
 
         all_checks.append(check_narration_coverage(
             plan_scenes or plan_data.get("script", ""),

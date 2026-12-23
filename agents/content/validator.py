@@ -25,6 +25,9 @@ from agents.content.settings import (
 )
 
 
+IG_HOOK_MAX_CHARS: int = 125
+
+
 def compute_scene_duration(narration: str) -> float:
     """Compute scene duration_hint_s from narration words: words / 2.5 + 0.5s, rounded up to 0.5s, clamped 3–8s."""
     words = len(re.findall(r"\S+", narration)) if isinstance(narration, str) else 0
@@ -55,8 +58,13 @@ def ensure_visual_prompt_style(visual_prompt: str, suffix: str = VISUAL_PROMPT_S
     vp = visual_prompt.strip() if isinstance(visual_prompt, str) else ""
     if not vp:
         return suffix
+    vp_lower = vp.lower()
     norm_suffix = suffix.rstrip(".").lower()
-    if norm_suffix in vp.lower():
+    if norm_suffix in vp_lower:
+        return vp
+    has_vertical = "vertical 9:16" in vp_lower
+    has_no_text = "no on-screen text" in vp_lower or "no readable on-screen text" in vp_lower
+    if has_vertical and has_no_text:
         return vp
     if not vp.endswith("."):
         vp += "."
@@ -293,8 +301,24 @@ def validate_plan(
         errors.append(f"YouTube description length ({len(yt_desc)}) exceeds {YT_DESCRIPTION_MAX_CHARS} characters")
 
     ig_caption = pt.get("instagram", {}).get("caption", "")
-    if len(ig_caption) > IG_CAPTION_MAX_CHARS:
-        errors.append(f"Instagram caption length ({len(ig_caption)}) exceeds {IG_CAPTION_MAX_CHARS} characters")
+    if isinstance(ig_caption, str):
+        if len(ig_caption) > IG_CAPTION_MAX_CHARS:
+            errors.append(f"Instagram caption length ({len(ig_caption)}) exceeds {IG_CAPTION_MAX_CHARS} characters")
+        ig_first_line = ig_caption.split("\n", 1)[0].strip()
+        if len(ig_first_line) > IG_HOOK_MAX_CHARS:
+            errors.append(
+                f"Instagram caption first line (hook) length ({len(ig_first_line)}) exceeds "
+                f"{IG_HOOK_MAX_CHARS} characters. Shorten the opening hook line to at most {IG_HOOK_MAX_CHARS} characters."
+            )
+
+    base_caption = plan.get("caption", "")
+    if isinstance(base_caption, str) and base_caption:
+        base_first_line = base_caption.split("\n", 1)[0].strip()
+        if len(base_first_line) > IG_HOOK_MAX_CHARS:
+            errors.append(
+                f"Caption first line (hook) length ({len(base_first_line)}) exceeds "
+                f"{IG_HOOK_MAX_CHARS} characters. Shorten the opening hook line to at most {IG_HOOK_MAX_CHARS} characters."
+            )
 
     # Mode-specific validation
     is_video_mode = mode == "video"

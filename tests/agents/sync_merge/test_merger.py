@@ -28,6 +28,14 @@ class TestVideoMerger(unittest.TestCase):
         self.assertTrue(out.exists())
         dur = self.merger.probe_duration(out)
         self.assertAlmostEqual(dur, 2.0, delta=0.15)
+        self.assertEqual(
+            set(self.merger.last_fit_stats.keys()),
+            {"clip_duration_s", "target_duration_s", "slow_factor", "freeze_s"},
+        )
+        self.assertAlmostEqual(self.merger.last_fit_stats["target_duration_s"], 2.0, delta=0.05)
+        self.assertAlmostEqual(self.merger.last_fit_stats["clip_duration_s"], 3.0, delta=0.15)
+        self.assertEqual(self.merger.last_fit_stats["slow_factor"], 1.0)
+        self.assertEqual(self.merger.last_fit_stats["freeze_s"], 0.0)
 
     def test_fit_clip_slow_case(self):
         # Clip L = 2.0s, Target T = 2.4s -> T/L = 1.2x <= 1.5x -> slow down without freeze
@@ -62,6 +70,10 @@ class TestVideoMerger(unittest.TestCase):
         self.assertTrue(out.exists())
         dur = self.merger.probe_duration(out)
         self.assertAlmostEqual(dur, 2.5, delta=0.2)
+        self.assertEqual(self.merger.last_fit_stats["slow_factor"], 1.5)
+        self.assertAlmostEqual(self.merger.last_fit_stats["clip_duration_s"], 1.0, delta=0.15)
+        self.assertAlmostEqual(self.merger.last_fit_stats["target_duration_s"], 2.5, delta=0.05)
+        self.assertAlmostEqual(self.merger.last_fit_stats["freeze_s"], 1.0, delta=0.2)
 
     def test_blur_fill_1080x1920(self):
         # 16:9 landscape source clip (e.g. 192x108)

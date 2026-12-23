@@ -1,9 +1,12 @@
 """Video Gen Agent: generates video clips for each planned scene using swappable engines."""
 from __future__ import annotations
 
+import concurrent.futures
+import os
 import re
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
@@ -20,6 +23,7 @@ from agents.video_gen.defaults import (
     ENGINE_RETRIES,
     MAX_SCENE_RETRIES,
     clamp_scene_duration_s,
+    estimate_ai_code_duration_s,
 )
 from agents.video_gen.probe import probe_video
 from agents.video_gen.providers import CharacterModel, get_provider, resolve_provider_name
@@ -258,93 +262,164 @@ class VideoGenAgent(BaseAgent):
             _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
             return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
-        # 4. Generate clips for each scene (resumable)
-        clips_records: List[Dict[str, Any]] = []
+        # 4. Generate clips for each scene (resumable; up to 2 parallel for ai_code on >=2 CPUs)
         retries = ENGINE_RETRIES.get(engine.name, MAX_SCENE_RETRIES)
+        event_lock = threading.Lock()
+        records_by_idx: Dict[int, Dict[str, Any]] = {}
+        pending_items: List[Tuple[int, Dict[str, Any]]] = []
 
-        for item in scene_plan:
-            scene = item["scene"]
+        def _locked_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
+            with event_lock:
+                _safe_append_event(task.run_dir, event_type, data)
+
+        def _read_scene_timings(scene_id: Any) -> Dict[str, float]:
+            timings_map = getattr(engine, "last_scene_timings", None)
+            if not isinstance(timings_map, dict):
+                return {}
+            lock = getattr(engine, "_timings_lock", None)
+            if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+                with lock:
+                    raw = timings_map.get(scene_id)
+                    return dict(raw) if isinstance(raw, dict) else {}
+            raw = timings_map.get(scene_id)
+            return dict(raw) if isinstance(raw, dict) else {}
+
+        for idx, item in enumerate(scene_plan):
             scene_id = item["scene_id"]
-            out_clip_path = item["out_clip_path"]
             existing_valid_path = item["existing_valid_path"]
             existing_probe = item["existing_probe"]
 
             if existing_valid_path and existing_probe:
                 rel_path = str(existing_valid_path.relative_to(task.run_dir)).replace("\\", "/")
                 dur, w, h = existing_probe
-                clips_records.append({
+                records_by_idx[idx] = {
                     "scene_id": scene_id,
                     "path": rel_path,
                     "duration_s": dur,
                     "width": w,
                     "height": h,
                     "provider": engine.name,
-                })
-                _safe_append_event(task.run_dir, "video_gen_clip_skipped", {
+                }
+                _locked_event("video_gen_clip_skipped", {
                     "scene_id": scene_id,
                     "reason": "existing_valid_clip",
                     "path": rel_path,
                 })
-                continue
+            else:
+                pending_items.append((idx, item))
 
-            # Generation loop with engine-specific retry budget
-            success = False
+        def _generate_one(idx: int, item: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]], Optional[str], Optional[Exception]]:
+            scene = item["scene"]
+            scene_id = item["scene_id"]
+            out_clip_path = item["out_clip_path"]
+
+            target: Dict[str, Any] = {}
+            if engine.name == "ai_code":
+                narration = scene.get("narration")
+                if isinstance(narration, str) and narration.strip():
+                    target["duration_s"] = estimate_ai_code_duration_s(narration)
+
             last_err: Optional[Exception] = None
-
             for attempt in range(1 + retries):
                 try:
                     engine.generate(
                         scene=scene,
                         character=character,
                         out_path=out_clip_path,
-                        target={},
+                        target=target,
                     )
 
                     # Strictly probe with ffprobe/ffmpeg; never trust engine metadata
                     real_dur, real_w, real_h = probe_video(out_clip_path)
 
                     rel_path = str(out_clip_path.relative_to(task.run_dir)).replace("\\", "/")
-                    clips_records.append({
+                    clip_record: Dict[str, Any] = {
                         "scene_id": scene_id,
                         "path": rel_path,
                         "duration_s": real_dur,
                         "width": real_w,
                         "height": real_h,
                         "provider": engine.name,
-                    })
-
-                    _safe_append_event(task.run_dir, "video_gen_clip_created", {
+                    }
+                    event_data: Dict[str, Any] = {
                         "scene_id": scene_id,
                         "path": rel_path,
                         "duration_s": real_dur,
                         "width": real_w,
                         "height": real_h,
                         "attempt": attempt + 1,
-                    })
-                    success = True
-                    break
+                    }
+
+                    timings = _read_scene_timings(scene_id)
+                    if "llm_time_s" in timings:
+                        clip_record["llm_time_s"] = timings["llm_time_s"]
+                        event_data["llm_time_s"] = timings["llm_time_s"]
+                    if "render_time_s" in timings:
+                        clip_record["render_time_s"] = timings["render_time_s"]
+                        event_data["render_time_s"] = timings["render_time_s"]
+
+                    _locked_event("video_gen_clip_created", event_data)
+                    return idx, clip_record, None, None
                 except Exception as ex:
                     last_err = ex
-                    _safe_append_event(task.run_dir, "video_gen_clip_attempt_failed", {
+                    _locked_event("video_gen_clip_attempt_failed", {
                         "scene_id": scene_id,
                         "attempt": attempt + 1,
                         "error": str(ex),
                     })
 
-            if not success:
-                err_msg = (
-                    f"Failed to generate clip for scene {scene_id} after "
-                    f"{1 + retries} attempts: {last_err}"
-                )
-                _safe_append_event(task.run_dir, "video_gen_failed", {
-                    "scene_id": scene_id,
-                    "error": err_msg,
-                })
+            err_msg = (
+                f"Failed to generate clip for scene {scene_id} after "
+                f"{1 + retries} attempts: {last_err}"
+            )
+            _locked_event("video_gen_failed", {
+                "scene_id": scene_id,
+                "error": err_msg,
+            })
+            return idx, None, err_msg, last_err
+
+        use_parallel = (
+            engine.name == "ai_code"
+            and (os.cpu_count() or 1) >= 2
+            and len(pending_items) > 1
+        )
+        if use_parallel:
+            failures: List[Tuple[int, Any, str, Optional[Exception]]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                future_map = {
+                    executor.submit(_generate_one, idx, item): (idx, item)
+                    for idx, item in pending_items
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    orig_idx, orig_item = future_map[fut]
+                    r_idx, clip_record, err_msg, last_err = fut.result()
+                    if clip_record is not None:
+                        records_by_idx[r_idx] = clip_record
+                    else:
+                        failures.append((orig_idx, orig_item["scene_id"], err_msg or "unknown error", last_err))
+            if failures:
+                failures.sort(key=lambda x: x[0])
+                _f_idx, failed_scene_id, err_msg, last_err = failures[0]
                 return AgentResult(
                     status="failed",
                     error=err_msg,
-                    summary=f"VideoGenAgent stopped at scene {scene_id}: {last_err}",
+                    summary=f"VideoGenAgent stopped at scene {failed_scene_id}: {last_err}",
                 )
+        else:
+            for idx, item in pending_items:
+                r_idx, clip_record, err_msg, last_err = _generate_one(idx, item)
+                if clip_record is not None:
+                    records_by_idx[r_idx] = clip_record
+                else:
+                    return AgentResult(
+                        status="failed",
+                        error=err_msg or f"Failed to generate clip for scene {item['scene_id']}",
+                        summary=f"VideoGenAgent stopped at scene {item['scene_id']}: {last_err}",
+                    )
+
+        clips_records: List[Dict[str, Any]] = [
+            records_by_idx[i] for i in range(len(scene_plan)) if i in records_by_idx
+        ]
 
         # 5. Write output clips.json
         clips_data: Dict[str, Any] = {

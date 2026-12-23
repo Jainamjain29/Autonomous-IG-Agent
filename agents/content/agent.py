@@ -207,7 +207,11 @@ class ContentAgent(BaseAgent):
 
             if is_script_mismatch and expected_script:
                 mismatch_err = next(err for err in errors if "Script mismatch" in err)
+                other_errors = [err for err in errors if err != mismatch_err]
                 repair_prompt = build_script_retry_prompt(expected_script, mismatch_err)
+                if other_errors:
+                    other_list = "\n".join(f"- {err}" for err in other_errors)
+                    repair_prompt += f"\n\nAlso fix these validation errors:\n{other_list}"
             else:
                 repair_prompt = build_repair_prompt(errors, response.text)
 

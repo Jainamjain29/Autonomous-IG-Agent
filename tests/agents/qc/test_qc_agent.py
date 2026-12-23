@@ -185,6 +185,31 @@ class TestQCAgent(unittest.TestCase):
         self.assertFalse(checks_by_name["video_resolution_standard"]["passed"])
         self.assertEqual(checks_by_name["video_resolution_standard"]["severity"], "warn")
 
+    def test_scene_freeze_warning_does_not_fail_qc(self):
+        spec = RunSpec(mode="generate", platforms=["instagram"])
+        run_id, run_dir = self._setup_run(
+            spec,
+            self.valid_plan,
+            self.valid_video,
+            self.valid_srt,
+            scene_timings=[{"scene_id": 1, "start_s": 0.0, "end_s": 3.0, "freeze_s": 0.85}],
+        )
+
+        agent = QCAgent()
+        task = AgentTask(run_id=run_id, run_dir=str(run_dir), spec=spec)
+        res = agent.run(task)
+
+        self.assertEqual(res.status, "ok")
+        with open(run_dir / "qc" / "report.json", "r", encoding="utf-8") as f:
+            report = json.load(f)
+        self.assertTrue(report["passed"])
+
+        checks_by_name = {c["name"]: c for c in report["checks"]}
+        self.assertIn("video_scene_freeze", checks_by_name)
+        self.assertFalse(checks_by_name["video_scene_freeze"]["passed"])
+        self.assertEqual(checks_by_name["video_scene_freeze"]["severity"], "warn")
+        self.assertIn("Scene 1 frozen for 0.85s (> 0.30s)", checks_by_name["video_scene_freeze"]["detail"])
+
     def test_existing_video_mode(self):
         # In existing video mode: spec.mode = "video", video_path specified in spec
         spec = RunSpec(mode="video", video_path=str(self.valid_video), platforms=["instagram"])

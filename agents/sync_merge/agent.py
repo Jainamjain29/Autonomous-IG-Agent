@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from core.agent import BaseAgent
 from core.contracts import AgentResult, AgentTask
+from core.runfolder import append_event
 from agents.sync_merge.alignment import calculate_cumulative_scene_timings
 from agents.sync_merge.merger import VideoMerger
 from agents.sync_merge.subtitles import (
@@ -20,10 +21,12 @@ from agents.sync_merge.subtitles import (
     TimedWord,
     TranscriberProvider,
     WhisperTranscriber,
+    align_words_to_script,
     clamp_words_to_scene,
     chunk_scene_words,
     generate_ass_content,
     generate_srt_content,
+    hold_chunk_gaps,
 )
 from agents.sync_merge.tts import (
     EdgeTTSProvider,
@@ -189,7 +192,12 @@ class SyncMergeAgent(BaseAgent):
             # 6. Whisper runs once on full voiceover for word timestamps
             full_prompt = " ".join(s["narration"].strip() for s in scenes)
             transcriber = self._resolve_transcriber(task)
-            words = transcriber.transcribe_words(full_voiceover_path, prompt_text=full_prompt)
+            whisper_words = transcriber.transcribe_words(full_voiceover_path, prompt_text=full_prompt)
+            words = (
+                align_words_to_script(whisper_words, full_prompt)
+                if full_prompt.strip()
+                else whisper_words
+            )
 
             # Clamp words into their scene windows and chunk into 2-4 words
             all_chunks = []
@@ -224,6 +232,9 @@ class SyncMergeAgent(BaseAgent):
                 all_chunks.extend(chunks)
                 chunk_counter += len(chunks)
 
+            # Hold short intra-scene gaps (< 1.0s) and extend last cue per scene to scene end
+            all_chunks = hold_chunk_gaps(all_chunks, scene_timings)
+
             # Generate and write SRT & ASS
             srt_content = generate_srt_content(all_chunks)
             srt_path = self.write_output_file(task, "subtitles.srt", srt_content)
@@ -246,6 +257,32 @@ class SyncMergeAgent(BaseAgent):
                     clip_path=raw_clip_path,
                     target_duration_s=target_T,
                     output_path=fitted_path,
+                )
+
+                fit_stats = dict(getattr(self.video_merger, "last_fit_stats", {}) or {})
+                timing["clip_duration_s"] = fit_stats.get("clip_duration_s", 0.0)
+                timing["target_duration_s"] = fit_stats.get("target_duration_s", round(target_T, 3))
+                timing["slow_factor"] = fit_stats.get("slow_factor", 1.0)
+                timing["freeze_s"] = fit_stats.get("freeze_s", 0.0)
+
+                fit_summary = (
+                    f"[sync_merge] scene {sid} fit: "
+                    f"clip={timing['clip_duration_s']:.3f}s "
+                    f"target={timing['target_duration_s']:.3f}s "
+                    f"slow={timing['slow_factor']:.3f}x "
+                    f"freeze={timing['freeze_s']:.3f}s"
+                )
+                print(fit_summary)
+                append_event(
+                    run_dir,
+                    "sync_merge_clip_fit",
+                    {
+                        "scene_id": sid,
+                        "clip_duration_s": timing["clip_duration_s"],
+                        "target_duration_s": timing["target_duration_s"],
+                        "slow_factor": timing["slow_factor"],
+                        "freeze_s": timing["freeze_s"],
+                    },
                 )
 
                 # Step 7b: 1080x1920 blur fill

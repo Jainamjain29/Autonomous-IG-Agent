@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 DEFAULT_PROVIDER = "ai_code"
@@ -44,6 +45,18 @@ GOOGLE_VIDEO_POLL_INTERVAL_S = 5
 GOOGLE_VIDEO_POLL_TIMEOUT_S = 300
 GOOGLE_VIDEO_REQUEST_TIMEOUT_S = 600
 GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE = 2
+
+
+def estimate_ai_code_duration_s(narration: str) -> float:
+    """Estimate clip duration for ai_code from narration word count.
+
+    Falls back to DEFAULT_CLIP_DURATION_S (5.0) when narration is empty.
+    Clamps non-empty estimates to [3.0, 15.0] seconds.
+    """
+    words = len(re.findall(r"\S+", narration or ""))
+    if words == 0:
+        return DEFAULT_CLIP_DURATION_S
+    return max(3.0, min(15.0, round(words * 0.5 + 0.7, 2)))
 
 
 def clamp_scene_duration_s(duration_hint_s: Any) -> int:

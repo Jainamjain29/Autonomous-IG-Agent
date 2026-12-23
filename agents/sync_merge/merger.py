@@ -16,6 +16,7 @@ class VideoMerger:
 
     def __init__(self, ffmpeg_exe: Optional[str] = None):
         self.ffmpeg_exe = (ffmpeg_exe or imageio_ffmpeg.get_ffmpeg_exe()).replace("\\", "/")
+        self.last_fit_stats: Dict[str, Any] = {}
 
     def probe_duration(self, media_path: Union[str, Path]) -> float:
         """Probe media duration in seconds via FFmpeg stderr output."""
@@ -55,6 +56,8 @@ class VideoMerger:
 
         if clip_dur >= target_dur:
             # Case 1: Trim
+            slow_factor = 1.0
+            freeze_dur = 0.0
             cmd = [
                 self.ffmpeg_exe,
                 "-y",
@@ -95,6 +98,13 @@ class VideoMerger:
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg fit_clip_to_duration failed for {clip_p}: {res.stderr}")
+
+        self.last_fit_stats = {
+            "clip_duration_s": round(clip_dur, 3),
+            "target_duration_s": round(target_dur, 3),
+            "slow_factor": round(slow_factor, 3),
+            "freeze_s": round(freeze_dur, 3),
+        }
 
         return out_p
 

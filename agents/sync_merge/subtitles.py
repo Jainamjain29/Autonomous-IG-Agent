@@ -1,11 +1,12 @@
 """Subtitle generation, word-level timing, chunking, and SRT/ASS builders."""
 from __future__ import annotations
 
+import difflib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 @dataclass
@@ -149,6 +150,266 @@ def chunk_scene_words(
     return result
 
 
+def _normalize_token(token: str) -> str:
+    """Normalize token for fuzzy matching: lowercase, alphanumeric only."""
+    return re.sub(r"[^a-z0-9]", "", token.lower())
+
+
+def _distribute_span_proportionally(
+    tokens: List[str],
+    span_start_s: float,
+    span_end_s: float,
+) -> List[TimedWord]:
+    """Distribute [span_start_s, span_end_s] proportionally across script tokens."""
+    if not tokens:
+        return []
+    start = max(0.0, float(span_start_s))
+    end = max(start, float(span_end_s))
+    if len(tokens) == 1:
+        return [TimedWord(word=tokens[0], start_s=round(start, 3), end_s=round(end, 3))]
+
+    weights = [max(1, len(_normalize_token(t)) or len(t)) for t in tokens]
+    total_w = float(sum(weights))
+    total_dur = end - start
+
+    result: List[TimedWord] = []
+    cursor = start
+    for i, (tok, w) in enumerate(zip(tokens, weights)):
+        if i == len(tokens) - 1:
+            tok_end = end
+        else:
+            tok_end = cursor + total_dur * (w / total_w)
+        result.append(TimedWord(word=tok, start_s=round(cursor, 3), end_s=round(tok_end, 3)))
+        cursor = tok_end
+    return result
+
+
+def align_words_to_script(
+    whisper_words: List[TimedWord],
+    script_text: str,
+) -> List[TimedWord]:
+    """Align Whisper word timestamps to exact script text using difflib.SequenceMatcher.
+
+    Always returns every script word in exact script order with original casing and
+    punctuation, using Whisper timing only, with monotonic non-negative timestamps.
+    """
+    script_tokens = [tok for tok in script_text.split() if tok]
+    if not script_tokens:
+        return list(whisper_words)
+
+    if not whisper_words:
+        # No Whisper timings available: return monotonic non-negative placeholders
+        return [
+            TimedWord(word=tok, start_s=0.0, end_s=0.0)
+            for tok in script_tokens
+        ]
+
+    script_norm = [_normalize_token(tok) for tok in script_tokens]
+    whisper_norm = [_normalize_token(w.word) for w in whisper_words]
+
+    matcher = difflib.SequenceMatcher(None, script_norm, whisper_norm, autojunk=False)
+    aligned: List[Optional[TimedWord]] = [None] * len(script_tokens)
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                ww = whisper_words[j1 + offset]
+                aligned[i1 + offset] = TimedWord(
+                    word=script_tokens[i1 + offset],
+                    start_s=float(ww.start_s),
+                    end_s=float(ww.end_s),
+                )
+        elif tag == "replace":
+            w_start = float(whisper_words[j1].start_s)
+            w_end = float(whisper_words[j2 - 1].end_s)
+            span_words = _distribute_span_proportionally(
+                script_tokens[i1:i2], w_start, w_end
+            )
+            for offset, tw in enumerate(span_words):
+                aligned[i1 + offset] = tw
+        # tag == "insert": extra Whisper words ignored (script text is canonical)
+        # tag == "delete": missed script words left as None for gap interpolation
+
+    # Pass 2: interpolate missed script words evenly between neighboring anchors
+    n = len(script_tokens)
+    idx = 0
+    while idx < n:
+        if aligned[idx] is not None:
+            idx += 1
+            continue
+        run_start = idx
+        while idx < n and aligned[idx] is None:
+            idx += 1
+        run_end = idx
+        count = run_end - run_start
+
+        if run_start > 0 and aligned[run_start - 1] is not None:
+            gap_start = aligned[run_start - 1].end_s
+        else:
+            gap_start = 0.0
+
+        if run_end < n and aligned[run_end] is not None:
+            gap_end = aligned[run_end].start_s
+        else:
+            gap_end = max(gap_start, float(whisper_words[-1].end_s))
+
+        gap_start = max(0.0, gap_start)
+        gap_end = max(gap_start, gap_end)
+        step = (gap_end - gap_start) / count if count > 0 else 0.0
+
+        for k in range(count):
+            s = gap_start + k * step
+            e = gap_end if k == count - 1 else gap_start + (k + 1) * step
+            aligned[run_start + k] = TimedWord(
+                word=script_tokens[run_start + k],
+                start_s=s,
+                end_s=e,
+            )
+
+    # Pass 3: enforce monotonic non-negative timestamps
+    result: List[TimedWord] = []
+    last_end = 0.0
+    for item in aligned:
+        assert item is not None
+        s = max(0.0, last_end, float(item.start_s))
+        e = max(s, float(item.end_s))
+        result.append(TimedWord(word=item.word, start_s=round(s, 3), end_s=round(e, 3)))
+        last_end = round(e, 3)
+
+    return result
+
+
+def hold_chunk_gaps(
+    chunks: List[SubtitleChunk],
+    scene_timings: List[Dict[str, Any]],
+    max_gap_s: float = 1.0,
+) -> List[SubtitleChunk]:
+    """Hold subtitle cues across short intra-scene gaps and to scene end.
+
+    Rules:
+    - Group/order chunks per scene_id.
+    - Consecutive chunks in the same scene: if 0 < (next.start_s - curr.end_s) < max_gap_s,
+      extend curr.end_s = next.start_s.
+    - Last chunk of each scene: extend last.end_s to scene's end_s if scene_end > last.end_s.
+    - Never allow curr.end_s to overlap next.start_s or exceed scene_end.
+    """
+    if not chunks:
+        return []
+
+    scene_end_map: Dict[Any, float] = {}
+    scene_order: List[Any] = []
+    for st in scene_timings or []:
+        if "scene_id" not in st:
+            continue
+        sid = st["scene_id"]
+        if sid not in scene_order:
+            scene_order.append(sid)
+        if st.get("end_s") is not None:
+            scene_end_map[sid] = float(st["end_s"])
+
+    grouped: Dict[Any, List[SubtitleChunk]] = {}
+    for c in chunks:
+        sid = c.scene_id
+        if sid not in grouped:
+            grouped[sid] = []
+            if sid not in scene_order:
+                scene_order.append(sid)
+        grouped[sid].append(c)
+
+    result: List[SubtitleChunk] = []
+    next_idx = 1
+
+    for sid in scene_order:
+        scene_chunks = grouped.get(sid)
+        if not scene_chunks:
+            continue
+
+        ordered = sorted(scene_chunks, key=lambda c: (c.start_s, c.chunk_index))
+        scene_end = scene_end_map.get(sid)
+        if scene_end is None:
+            scene_end = scene_end_map.get(str(sid))
+
+        for i, c in enumerate(ordered):
+            new_start = round(float(c.start_s), 3)
+            new_end = float(c.end_s)
+
+            if i < len(ordered) - 1:
+                nxt = ordered[i + 1]
+                nxt_start = float(nxt.start_s)
+                gap = nxt_start - new_end
+                if 0.0 < gap < max_gap_s:
+                    new_end = nxt_start
+                # Never overlap next chunk
+                if new_end > nxt_start:
+                    new_end = nxt_start
+            else:
+                # Last chunk of the scene: hold until scene end_s
+                if scene_end is not None and scene_end > new_end:
+                    new_end = scene_end
+
+            # Never exceed scene_end
+            if scene_end is not None and new_end > scene_end:
+                new_end = scene_end
+
+            new_end = round(max(new_start, new_end), 3)
+
+            result.append(
+                SubtitleChunk(
+                    chunk_index=c.chunk_index if c.chunk_index else next_idx,
+                    scene_id=c.scene_id,
+                    words=list(c.words),
+                    start_s=new_start,
+                    end_s=new_end,
+                    text=c.text,
+                )
+            )
+            next_idx += 1
+
+    return result
+
+
+def _estimate_text_width_px(text: str, font_size: int = 72) -> float:
+    """Rough pixel width estimate for Arial Bold text to avoid >2 line ASS wrapping."""
+    total = 0.0
+    for ch in text:
+        if ch in " ilI1.,:;'!|":
+            total += 0.28 * font_size
+        elif ch in "MWmw@%":
+            total += 0.78 * font_size
+        elif ch.isupper():
+            total += 0.64 * font_size
+        else:
+            total += 0.52 * font_size
+    return total
+
+
+def _find_two_line_split(
+    words: List[str],
+    font_size: int = 72,
+    max_line_px: float = 895.0,
+) -> Optional[int]:
+    """Return word split index for max 2 balanced lines if text exceeds max_line_px."""
+    if len(words) < 2:
+        return None
+    full_line = " ".join(words)
+    if _estimate_text_width_px(full_line, font_size=font_size) <= max_line_px:
+        return None
+
+    mid = len(words) / 2.0
+    best_idx = 1
+    best_score: Optional[Tuple[float, float]] = None
+
+    for idx in range(1, len(words)):
+        left_w = _estimate_text_width_px(" ".join(words[:idx]), font_size=font_size)
+        right_w = _estimate_text_width_px(" ".join(words[idx:]), font_size=font_size)
+        score = (max(left_w, right_w), abs(idx - mid))
+        if best_score is None or score < best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx
+
+
 def generate_srt_content(chunks: List[SubtitleChunk]) -> str:
     """Generate standard SubRip (SRT) format text from chunks."""
     if not chunks:
@@ -175,11 +436,12 @@ def generate_ass_content(chunks: List[SubtitleChunk]) -> str:
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
+WrapStyle: 0
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,52,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,2,60,60,180,1
+Style: Default,Arial,72,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,65,120,680,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -189,6 +451,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for c in chunks:
         words = c.words
         num_words = len(words)
+        plain_words = [w.word.replace("\r", " ").replace("\n", " ").replace(r"\N", " ").strip() for w in words]
+        split_idx = _find_two_line_split(plain_words, font_size=72, max_line_px=895.0)
+
         for k, curr_w in enumerate(words):
             # Display window for word k highlight
             start_t = curr_w.start_s
@@ -199,13 +464,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             # Build line with current word highlighted (Yellow: &H00FFFF&, White: &HFFFFFF&)
             parts = []
-            for j, w in enumerate(words):
+            for j, word_text in enumerate(plain_words):
                 if j == k:
-                    parts.append(r"{\c&H00FFFF&}" + w.word + r"{\c&HFFFFFF&}")
+                    parts.append(r"{\c&H00FFFF&}" + word_text + r"{\c&HFFFFFF&}")
                 else:
-                    parts.append(w.word)
+                    parts.append(word_text)
 
-            line_text = " ".join(parts)
+            if split_idx is not None:
+                line_text = " ".join(parts[:split_idx]) + r"\N" + " ".join(parts[split_idx:])
+            else:
+                line_text = " ".join(parts)
+
             start_str = format_ass_timestamp(start_t)
             end_str = format_ass_timestamp(end_t)
             dialogue_lines.append(
