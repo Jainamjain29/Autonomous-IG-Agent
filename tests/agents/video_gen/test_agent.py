@@ -25,6 +25,7 @@ from agents.video_gen.providers.base import (
     VideoProvider,
     register_provider,
 )
+from agents.video_gen.providers.google_video import GoogleVideoProvider
 
 
 class TestVideoGenAgent(unittest.TestCase):
@@ -76,11 +77,11 @@ class TestVideoGenAgent(unittest.TestCase):
 
         return AgentTask(run_id=run_id, run_dir=str(run_dir), spec=spec)
 
-    def test_registry_contains_expected_engines_and_alias(self):
-        """Canonical registry contains ai_code, veo, placeholder; legacy alias resolves cleanly."""
+    def test_registry_contains_expected_engines_and_aliases(self):
+        """Canonical registry contains ai_code, google_video, placeholder; legacy aliases resolve cleanly."""
         engines = list_providers()
         self.assertIn("ai_code", engines)
-        self.assertIn("veo", engines)
+        self.assertIn("google_video", engines)
         self.assertIn("placeholder", engines)
         self.assertEqual(DEFAULT_PROVIDER, "ai_code")
 
@@ -90,10 +91,14 @@ class TestVideoGenAgent(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_provider(removed_name)
 
-        # Backwards-compatible alias resolves to AICodeProvider
-        aliased = get_provider("claude_code")
-        self.assertIsInstance(aliased, AICodeProvider)
-        self.assertEqual(aliased.name, "ai_code")
+        # Backwards-compatible aliases resolve cleanly to canonical engines
+        aliased_ai = get_provider("claude_code")
+        self.assertIsInstance(aliased_ai, AICodeProvider)
+        self.assertEqual(aliased_ai.name, "ai_code")
+
+        aliased_gv = get_provider("veo")
+        self.assertIsInstance(aliased_gv, GoogleVideoProvider)
+        self.assertEqual(aliased_gv.name, "google_video")
 
     def test_engine_resolution_order(self):
         """Order: spec.video_engine > user setting get_video_settings() > default ai_code."""
@@ -103,7 +108,7 @@ class TestVideoGenAgent(unittest.TestCase):
         task1 = self._setup_run(scenes=scenes, provider=None, video_engine="placeholder")
         with mock.patch(
             "agents.video_gen.agent._load_video_settings",
-            return_value={"video_engine": "veo"},
+            return_value={"video_engine": "google_video"},
         ):
             res1 = VideoGenAgent().run(task1)
         self.assertEqual(res1.status, "ok")
@@ -145,56 +150,66 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertEqual(res4.status, "ok")
         mock_get_provider.assert_called_once_with("ai_code")
 
-    def test_veo_estimated_cost_written_and_cost_guard_blocks_before_prepare(self):
-        """Veo writes estimated_cost_usd to clips.json and blocks over-cap runs before prepare()."""
+    def test_google_video_metadata_cost_guard_and_no_outer_retry(self):
+        """google_video writes cost/model/resolution to clips.json, blocks before prepare(), and never retries in agent."""
         scenes = [
-            {"id": 1, "visual_prompt": "Scene 1", "duration_hint_s": 4.0},
-            {"id": 2, "visual_prompt": "Scene 2", "duration_hint_s": 4.0},
+            {"id": 1, "visual_prompt": "Scene 1", "duration_hint_s": 4.2},  # ceil -> 5s
+            {"id": 2, "visual_prompt": "Scene 2", "duration_hint_s": 2.0},  # clamp -> 3s
         ]
 
-        # Allowed run writes estimated_cost_usd & engine & veo_model
         task_ok = self._setup_run(
             scenes=scenes,
             provider=None,
-            video_engine="veo",
+            video_engine="google_video",
         )
         fake_settings = {
-            "video_engine": "veo",
-            "veo_model": "veo-test-model",
-            "veo_max_clips": 5,
-            "veo_cost_cap_usd": 5.0,
-            "veo_cost_per_clip_usd": 0.75,
+            "video_engine": "google_video",
+            "google_video_model": "gemini-omni-1.2-flash",
+            "google_video_resolution": "720p",
+            "google_video_cost_per_second_usd": 0.10,
+            "google_video_max_clips": 8,
+            "google_video_cost_cap_usd": 5.0,
         }
 
-        from agents.video_gen.providers.veo import VeoProvider
-        provider = VeoProvider()
+        provider = GoogleVideoProvider()
 
         def fake_gen(scene, character, out_path, target=None):
+            dur_s = 5 if scene["id"] == 1 else 3
             make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+            provider.accepted_requests += 1
             provider.clips_generated += 1
-            provider.estimated_cost_usd = round(provider.clips_generated * provider.cost_per_clip_usd, 4)
-            return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "veo")
+            provider.estimated_cost_usd = round(
+                provider.estimated_cost_usd + dur_s * provider.cost_per_second_usd,
+                4,
+            )
+            return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "google_video")
 
         with mock.patch("agents.video_gen.agent._load_video_settings", return_value=fake_settings), \
              mock.patch("agents.video_gen.agent.get_provider", return_value=provider), \
-             mock.patch.object(provider, "prepare", side_effect=lambda **kw: setattr(provider, "resolved_model", "veo-test-model")), \
+             mock.patch.object(
+                 provider,
+                 "prepare",
+                 side_effect=lambda **kw: setattr(provider, "resolved_model", "gemini-omni-1.2-flash"),
+             ), \
              mock.patch.object(provider, "generate", side_effect=fake_gen):
             res_ok = VideoGenAgent().run(task_ok)
 
         self.assertEqual(res_ok.status, "ok")
         clips_data = json.loads(Path(res_ok.outputs["clips"]).read_text(encoding="utf-8"))
-        self.assertEqual(clips_data["engine"], "veo")
-        self.assertEqual(clips_data["veo_model"], "veo-test-model")
-        self.assertAlmostEqual(clips_data["estimated_cost_usd"], 1.5)
+        self.assertEqual(clips_data["engine"], "google_video")
+        self.assertEqual(clips_data["google_video_model"], "gemini-omni-1.2-flash")
+        self.assertEqual(clips_data["google_video_resolution"], "720p")
+        # (5s + 3s) * $0.10/s = $0.80
+        self.assertAlmostEqual(clips_data["estimated_cost_usd"], 0.80)
 
-        # Over-cap run refuses before prepare() or generate() is ever called
+        # Over-cap run refuses BEFORE prepare() or generate() is ever called
         task_blocked = self._setup_run(
             scenes=scenes,
             provider=None,
-            video_engine="veo",
-            extra_video={"veo_cost_cap_usd": 1.0, "veo_cost_per_clip_usd": 0.75},
+            video_engine="google_video",
+            extra_video={"google_video_cost_cap_usd": 0.70, "google_video_cost_per_second_usd": 0.10},
         )
-        blocked_provider = VeoProvider()
+        blocked_provider = GoogleVideoProvider()
         with mock.patch("agents.video_gen.agent._load_video_settings", return_value=fake_settings), \
              mock.patch("agents.video_gen.agent.get_provider", return_value=blocked_provider), \
              mock.patch.object(blocked_provider, "prepare") as mock_prep, \
@@ -205,6 +220,22 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertIn("cost guard", res_blocked.error.lower())
         mock_prep.assert_not_called()
         mock_gen.assert_not_called()
+
+        # Outer agent loop must NOT retry google_video on failure (ENGINE_RETRIES["google_video"] == 0)
+        task_timeout = self._setup_run(
+            scenes=[{"id": 1, "visual_prompt": "Slow", "duration_hint_s": 5.0}],
+            provider=None,
+            video_engine="google_video",
+        )
+        timeout_provider = GoogleVideoProvider()
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value=fake_settings), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=timeout_provider), \
+             mock.patch.object(timeout_provider, "prepare"), \
+             mock.patch.object(timeout_provider, "generate", side_effect=TimeoutError("read timed out")) as mock_tgen:
+            res_to = VideoGenAgent().run(task_timeout)
+
+        self.assertEqual(res_to.status, "failed")
+        self.assertEqual(mock_tgen.call_count, 1)
 
     def test_full_run_placeholder_matches_readme_fields_exactly(self):
         """Full run with placeholder engine writes clips.json with exact README schema."""
@@ -317,7 +348,7 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertIn("Unknown video provider 'quantum_ai_engine'", result.error)
         self.assertIn("placeholder", result.error)
         self.assertIn("ai_code", result.error)
-        self.assertIn("veo", result.error)
+        self.assertIn("google_video", result.error)
         self.assertNotIn("fl" + "ow", result.error.lower())
 
     def test_probe_values_used_not_engine_claims(self):

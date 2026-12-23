@@ -11,12 +11,15 @@ from core.agent import BaseAgent
 from core.contracts import AgentResult, AgentTask
 from core.runfolder import append_event
 from agents.video_gen.defaults import (
+    DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
+    DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
+    DEFAULT_GOOGLE_VIDEO_MAX_CLIPS,
+    DEFAULT_GOOGLE_VIDEO_MODEL,
+    DEFAULT_GOOGLE_VIDEO_RESOLUTION,
     DEFAULT_PROVIDER,
-    DEFAULT_VEO_COST_CAP_USD,
-    DEFAULT_VEO_COST_PER_CLIP_USD,
-    DEFAULT_VEO_MAX_CLIPS,
     ENGINE_RETRIES,
     MAX_SCENE_RETRIES,
+    clamp_scene_duration_s,
 )
 from agents.video_gen.probe import probe_video
 from agents.video_gen.providers import CharacterModel, get_provider, resolve_provider_name
@@ -105,7 +108,7 @@ class VideoGenAgent(BaseAgent):
         else:
             raw_provider_name = DEFAULT_PROVIDER
 
-        # Normalize legacy aliases (e.g., "claude_code" -> "ai_code")
+        # Normalize legacy aliases to their canonical engine name
         provider_name = resolve_provider_name(raw_provider_name)
 
         # Resolve engine (unknown or removed names raise a clear ValueError listing available engines)
@@ -116,22 +119,39 @@ class VideoGenAgent(BaseAgent):
             _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
             return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
-        # Merge effective Veo settings (run overrides > per-user settings > defaults)
-        effective_veo_settings: Dict[str, Any] = {
-            "veo_model": video_cfg.get("veo_model", video_settings.get("veo_model")),
-            "veo_max_clips": int(
-                video_cfg.get("veo_max_clips", video_settings.get("veo_max_clips", DEFAULT_VEO_MAX_CLIPS))
+        # Merge effective Google Video settings (run overrides > per-user settings > defaults)
+        raw_model = video_cfg.get(
+            "google_video_model",
+            video_settings.get("google_video_model", DEFAULT_GOOGLE_VIDEO_MODEL),
+        )
+        effective_google_video_settings: Dict[str, Any] = {
+            "google_video_model": DEFAULT_GOOGLE_VIDEO_MODEL if raw_model is None else raw_model,
+            "google_video_resolution": video_cfg.get(
+                "google_video_resolution",
+                video_settings.get("google_video_resolution", DEFAULT_GOOGLE_VIDEO_RESOLUTION),
             ),
-            "veo_cost_cap_usd": float(
+            "google_video_cost_per_second_usd": float(
                 video_cfg.get(
-                    "veo_cost_cap_usd",
-                    video_settings.get("veo_cost_cap_usd", DEFAULT_VEO_COST_CAP_USD),
+                    "google_video_cost_per_second_usd",
+                    video_settings.get(
+                        "google_video_cost_per_second_usd",
+                        DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
+                    ),
                 )
             ),
-            "veo_cost_per_clip_usd": float(
+            "google_video_max_clips": int(
                 video_cfg.get(
-                    "veo_cost_per_clip_usd",
-                    video_settings.get("veo_cost_per_clip_usd", DEFAULT_VEO_COST_PER_CLIP_USD),
+                    "google_video_max_clips",
+                    video_settings.get("google_video_max_clips", DEFAULT_GOOGLE_VIDEO_MAX_CLIPS),
+                )
+            ),
+            "google_video_cost_cap_usd": float(
+                video_cfg.get(
+                    "google_video_cost_cap_usd",
+                    video_settings.get(
+                        "google_video_cost_cap_usd",
+                        DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
+                    ),
                 )
             ),
         }
@@ -165,18 +185,22 @@ class VideoGenAgent(BaseAgent):
                 "existing_probe": existing_probe,
             })
 
-        scenes_to_generate = sum(1 for item in scene_plan if item["existing_valid_path"] is None)
+        planned_durations = [
+            clamp_scene_duration_s(item["scene"].get("duration_hint_s"))
+            for item in scene_plan
+            if item["existing_valid_path"] is None
+        ]
+        scenes_to_generate = len(planned_durations)
 
-        # Apply Veo settings and enforce cost guard BEFORE prepare() / any HTTP call
-        estimated_cost_usd: Optional[float] = None
-        if engine.name == "veo":
+        # Apply Google Video settings and enforce cost guard BEFORE prepare() / any HTTP call
+        if engine.name == "google_video":
             if hasattr(engine, "apply_settings"):
-                engine.apply_settings(effective_veo_settings, override_explicit=True)
+                engine.apply_settings(effective_google_video_settings, override_explicit=True)
             try:
                 if hasattr(engine, "check_cost_guard"):
-                    estimated_cost_usd = engine.check_cost_guard(scenes_to_generate)
+                    engine.check_cost_guard(planned_durations)
             except Exception as e:
-                err_msg = f"Veo cost guard refused generation: {e}"
+                err_msg = f"Google Video cost guard refused generation: {e}"
                 _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
                 return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
@@ -200,7 +224,10 @@ class VideoGenAgent(BaseAgent):
             "run_dir": task.run_dir,
             "agent_dir": agent_dir,
             "planned_clips": scenes_to_generate,
-            "video_settings": effective_veo_settings if engine.name == "veo" else video_settings,
+            "planned_durations": planned_durations,
+            "video_settings": (
+                effective_google_video_settings if engine.name == "google_video" else video_settings
+            ),
         }
         try:
             engine.prepare(run_ctx=run_ctx, character=character)
@@ -303,19 +330,25 @@ class VideoGenAgent(BaseAgent):
             "engine": engine.name,
             "clips": clips_records,
         }
-        if engine.name == "veo":
-            if estimated_cost_usd is None:
-                estimated_cost_usd = round(
-                    scenes_to_generate * effective_veo_settings["veo_cost_per_clip_usd"],
-                    4,
-                )
-            clips_data["estimated_cost_usd"] = round(
-                float(getattr(engine, "estimated_cost_usd", estimated_cost_usd)),
+        if engine.name == "google_video":
+            default_cost = round(
+                sum(planned_durations) * effective_google_video_settings["google_video_cost_per_second_usd"],
                 4,
             )
-            resolved_model = getattr(engine, "resolved_model", None) or effective_veo_settings.get("veo_model")
+            clips_data["estimated_cost_usd"] = round(
+                float(getattr(engine, "estimated_cost_usd", default_cost)),
+                4,
+            )
+            resolved_model = (
+                getattr(engine, "resolved_model", None)
+                or effective_google_video_settings.get("google_video_model")
+            )
             if resolved_model:
-                clips_data["veo_model"] = resolved_model
+                clips_data["google_video_model"] = resolved_model
+            clips_data["google_video_resolution"] = (
+                getattr(engine, "resolution", None)
+                or effective_google_video_settings.get("google_video_resolution")
+            )
 
         output_file = self.write_output_json(task, "clips.json", clips_data)
 

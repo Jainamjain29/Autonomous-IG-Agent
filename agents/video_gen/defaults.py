@@ -1,4 +1,8 @@
 """Default constants and settings for Video Generation Agent."""
+from __future__ import annotations
+
+import math
+from typing import Any
 
 DEFAULT_PROVIDER = "ai_code"
 DEFAULT_WIDTH = 1080
@@ -11,11 +15,12 @@ DEFAULT_CLIP_DURATION_S = 5.0
 
 # Per-engine retry budget:
 # ai_code retries once internally with error feedback, so agent gives 1 extra attempt.
-# veo and placeholder get 2 retries.
+# google_video handles at most one retry internally (ONLY on 429/5xx, NEVER on timeout),
+# so the outer agent loop MUST NOT retry google_video requests.
 ENGINE_RETRIES = {
     "ai_code": 1,
     "claude_code": 1,
-    "veo": 2,
+    "google_video": 0,
     "placeholder": 2,
 }
 MAX_SCENE_RETRIES = 2  # Fallback default
@@ -23,9 +28,34 @@ MAX_SCENE_RETRIES = 2  # Fallback default
 # Watchdog timeout per scene in seconds (wall-clock limit)
 RENDER_TIMEOUT_S = 300
 
-# Veo engine defaults (direct Gemini REST API)
-DEFAULT_VEO_MAX_CLIPS = 5
-DEFAULT_VEO_COST_CAP_USD = 5.0
-DEFAULT_VEO_COST_PER_CLIP_USD = 0.75
-VEO_POLL_INTERVAL_S = 10
-VEO_POLL_TIMEOUT_S = 300
+# Google Video (Gemini Omni Interactions API) defaults
+# Note: Google deprecated gemini-omni-1.1-flash and routes it to gemini-omni-1.2-flash
+# (https://ai.google.dev/gemini-api/docs/omni).
+DEFAULT_GOOGLE_VIDEO_MODEL = "gemini-omni-1.2-flash"
+DEFAULT_GOOGLE_VIDEO_RESOLUTION = "720p"
+VALID_GOOGLE_VIDEO_RESOLUTIONS = ("360p", "720p", "1080p", "4k")
+DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD = 0.10
+DEFAULT_GOOGLE_VIDEO_MAX_CLIPS = 8
+DEFAULT_GOOGLE_VIDEO_COST_CAP_USD = 5.0
+GOOGLE_VIDEO_MIN_DURATION_S = 3
+GOOGLE_VIDEO_MAX_DURATION_S = 10
+GOOGLE_VIDEO_DEFAULT_DURATION_S = 5
+GOOGLE_VIDEO_POLL_INTERVAL_S = 5
+GOOGLE_VIDEO_POLL_TIMEOUT_S = 300
+
+
+def clamp_scene_duration_s(duration_hint_s: Any) -> int:
+    """Round UP a scene duration hint to a whole second and clamp to [3, 10].
+
+    Returns GOOGLE_VIDEO_DEFAULT_DURATION_S (5) when missing, non-numeric,
+    non-finite, boolean, or non-positive.
+    """
+    if duration_hint_s is None or isinstance(duration_hint_s, bool):
+        return GOOGLE_VIDEO_DEFAULT_DURATION_S
+    try:
+        val = float(duration_hint_s)
+    except (TypeError, ValueError):
+        return GOOGLE_VIDEO_DEFAULT_DURATION_S
+    if not math.isfinite(val) or val <= 0:
+        return GOOGLE_VIDEO_DEFAULT_DURATION_S
+    return int(max(GOOGLE_VIDEO_MIN_DURATION_S, min(GOOGLE_VIDEO_MAX_DURATION_S, math.ceil(val))))

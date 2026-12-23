@@ -29,45 +29,49 @@
 - Added `tests/agents/video_gen/__init__.py` for clean unittest package discovery.
 - Kept changes strictly scoped to `agents/video_gen/` and `tests/agents/video_gen/`.
 
-## Video Engine Refactor: Remove Legacy Browser Scraper, Rename to `ai_code`, Add `veo`
+## Video Engine Refactor: Remove Legacy Browser Scraper, Rename to `ai_code`, Add Direct Google Video Engine
+- Deleted the legacy browser scraper provider, its selector map, and its test module.
+- Renamed `claude_code` → `ai_code` (`AICodeProvider`, `name="ai_code"`) with backwards-compatible alias `"claude_code" -> "ai_code"`.
+- All `ai_code` LLM calls go through `core.llm.complete(agent="video_gen", ...)` with no hard-coded model name.
+- Engine resolution order: `spec.video_engine` > `core.settings.service.get_video_settings()["video_engine"]` > `defaults.DEFAULT_PROVIDER` (`"ai_code"`).
+
+## Gemini Omni Migration (`google_video`)
+
+### Live Docs Finding
+- Per `https://ai.google.dev/gemini-api/docs/omni`:
+  - `gemini-omni-1.1-flash` is deprecated and no longer selectable in Google AI Studio; API requests route to `gemini-omni-1.2-flash` at Gemini Omni 1.2 Flash rates.
+  - Default model is therefore set to `DEFAULT_GOOGLE_VIDEO_MODEL = "gemini-omni-1.2-flash"` (still editable and validated against the live `/v1beta/models` list before generating).
+  - Interactions API responses deliver video under `steps[]` (`type == "model_output"`) → `content[]` (`type == "video"`) as either base64 `"data"` or Files API `"uri"`.
 
 ### Changes Made
-1. **Removed legacy browser scraper completely**
-   - Deleted the old scraper provider, its selector map, and its test module.
-   - Removed all imports, registrations, retry entries, CLI choices, and documentation references.
-   - Kept Playwright strictly for local headless HTML rendering in `ai_code`.
+1. **Removed legacy Google video provider and replaced with `google_video`**
+   - Deleted the previous provider module and its test file; created `agents/video_gen/providers/google_video.py` (`GoogleVideoProvider`, `name="google_video"`).
+   - Kept legacy alias mapping `"veo" -> "google_video"` (alongside `"claude_code" -> "ai_code"`) in both `core/settings/service.py` (`VIDEO_ENGINE_ALIASES`) and `agents/video_gen/providers/__init__.py` (`register_alias`).
+   - Canonical registry is now `["ai_code", "google_video", "placeholder"]`.
 
-2. **Renamed `claude_code` to `ai_code` (with backwards-compatible alias)**
-   - Renamed `agents/video_gen/providers/claude_code.py` → `agents/video_gen/providers/ai_code.py` (`AICodeProvider`, `name="ai_code"`).
-   - Registered `"ai_code"` as the canonical engine and `"claude_code"` as a registry alias pointing to `AICodeProvider` (`list_providers()` returns canonical engines only: `["ai_code", "placeholder", "veo"]`).
-   - All LLM calls go through `core.llm.complete(agent="video_gen", ...)` with NO `model=` kwarg, using whatever model AI Settings configures for `video_gen` (Claude, Gemini, or any `openai_compat` provider).
-   - Preserved `{{CHARACTER}}` slot, `design_kit.json`, `character.svg`, network sandbox, 300s render watchdog, retry feedback, and Playwright rendering.
-   - Updated `defaults.py`: `DEFAULT_PROVIDER = "ai_code"`, `ENGINE_RETRIES = {"ai_code": 1, "claude_code": 1, "veo": 2, "placeholder": 2}`.
+2. **Implemented `GoogleVideoProvider` (`agents/video_gen/providers/google_video.py`)**
+   - Uses `requests` directly (no new SDK).
+   - Resolves `GEMINI_API_KEY` via `core.settings.service.resolve_api_key("GEMINI_API_KEY")`.
+   - Always sends key via `x-goog-api-key` header (never in URL query params) and redacts key from all errors.
+   - `list_google_video_models()` queries `GET /v1beta/models` with `nextPageToken` pagination and returns stripped model IDs containing `"omni"` (case-insensitive).
+   - Validates configured `google_video_model` against the live list before calling `POST /v1beta/interactions`.
+   - Supports both base64 `"data"` output and `"uri"` output (extracts `FILE_ID`, polls `GET /v1beta/files/{FILE_ID}` until `ACTIVE` handling both string and dict `state`, raises cleanly on `FAILED`, downloads clip sending `x-goog-api-key` ONLY to `generativelanguage.googleapis.com`).
+   - Probes output MP4 with `probe_video()`.
 
-3. **Added `veo` engine (`agents/video_gen/providers/veo.py`)**
-   - Direct Gemini REST API calls via `requests` (no new SDK).
-   - Key lookup via `core.settings.service.resolve_api_key("GEMINI_API_KEY")` (falling back to env), failing clearly when missing.
-   - Added `list_veo_models(api_key=None, timeout_s=30)` calling `GET /v1beta/models` and returning model names containing `"veo"` (case-insensitive, stripped of `"models/"` prefix).
-   - Zero hard-coded Veo model names; validates configured `veo_model` against the live list returned by `list_veo_models()` or selects from the returned list if unset (raising a clear error if none are available).
-   - Long-running operation start (`POST .../models/{model}:predictLongRunning` with `aspectRatio: "9:16"` and optional `durationSeconds`), polling until `done == true` or `timeout_s`, download (appending key only for unsigned Google API hosts without ever logging it), and real probing via `probe_video()`.
-   - Cost guard (`veo_max_clips`, `veo_cost_cap_usd`, `veo_cost_per_clip_usd`) refuses generation BEFORE making any HTTP request when clip count or estimated cost exceeds caps.
-   - Added defaults in `defaults.py`: `DEFAULT_VEO_MAX_CLIPS = 5`, `DEFAULT_VEO_COST_CAP_USD = 5.0`, `DEFAULT_VEO_COST_PER_CLIP_USD = 0.75`, `VEO_POLL_INTERVAL_S = 10`, `VEO_POLL_TIMEOUT_S = 300`.
+3. **Settings, Duration Clamping, Cost Guard, and Retry Policy**
+   - Added `clamp_scene_duration_s()` in `defaults.py`: rounds UP (`math.ceil`) to whole seconds and clamps to `[3, 10]` (default `5s`).
+   - Updated `core/settings/service.py`, `core/settings/__init__.py`, `config/agents.yaml`, `core/llm/gateway.py`, and `dashboard/ai_settings.py` with:
+     - `google_video_model` (`"gemini-omni-1.2-flash"`)
+     - `google_video_resolution` (`"720p"`; valid: `360p`, `720p`, `1080p`, `4k`)
+     - `google_video_cost_per_second_usd` (`0.10`)
+     - `google_video_max_clips` (`8`)
+     - `google_video_cost_cap_usd` (`5.0`)
+   - Pre-flight cost guard checks clip count and `sum(clamped_durations) * google_video_cost_per_second_usd <= google_video_cost_cap_usd` before the first HTTP request.
+   - Running cap counts every accepted HTTP 2xx request immediately, even if polling/download/probing fails later, and refuses subsequent scenes that would exceed the cap.
+   - Retry policy: retries at most once, ONLY on HTTP `429` or `5xx`, NEVER on `requests.Timeout`. `ENGINE_RETRIES["google_video"] = 0`.
+   - `video_gen/clips.json` records `engine`, `estimated_cost_usd`, `google_video_model`, and `google_video_resolution` for `google_video` runs.
 
-4. **Updated `agents/video_gen/agent.py`**
-   - Engine resolution order:
-     1. Run override: `spec.video_engine` (fallback: run-level `video.provider` from `extra.video` / `spec.video` / `spec.yaml`)
-     2. Per-user setting: `core.settings.service.get_video_settings()["video_engine"]`
-     3. Default: `defaults.DEFAULT_PROVIDER` (`"ai_code"`)
-   - Normalizes legacy `"claude_code"` → `"ai_code"` and rejects unknown/removed engine names cleanly.
-   - Runs Veo cost guard across all scenes needing generation before `prepare()` or any HTTP call.
-   - Writes `"engine"` in `video_gen/clips.json` alongside `"clips"`, plus `"estimated_cost_usd"` (and `"veo_model"`) when running `veo`.
-
-5. **Updated docs, template, and CLI**
-   - Updated `agents/video_gen/providers/api_template.py` docstrings for future Runway / Luma / Kling API integrations.
-   - Updated `agents/video_gen/run_sample.py` CLI choices to `ai_code`, `claude_code` (alias), `veo`, `placeholder`.
-   - Updated `agents/video_gen/README.md` with engines, resolution order, and `clips.json` fields.
-
-6. **Updated tests (`tests/agents/video_gen/`)**
-   - Replaced `test_claude_code.py` with `test_ai_code.py` and added verification that `core.llm.complete` is called with `agent="video_gen"` and NO `model=` kwarg.
-   - Added `test_veo.py` with mocked `requests`: model list probe, success path, poll timeout, cost cap refusal (max_clips and cost_cap_usd with zero HTTP POSTs), missing API key, and rejection of model not in live list.
-   - Updated `test_agent.py`: registry checks (no legacy scraper; has `ai_code`, `veo`, `placeholder`; `claude_code` alias resolves to `AICodeProvider`), engine resolution order, and Veo `estimated_cost_usd` written in `clips.json`.
+4. **Tests**
+   - Replaced legacy provider tests with `tests/agents/video_gen/test_google_video.py`.
+   - Updated `tests/agents/video_gen/test_agent.py` and `tests/core/test_video_engine_settings.py`.
+   - Added `tests/agents/sync_merge/test_audio_replacement.py` verifying via DFT magnitude analysis that `SyncMergeAgent` replaces clip audio with the voiceover track.

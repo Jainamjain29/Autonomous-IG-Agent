@@ -1,0 +1,672 @@
+"""Google Video (Gemini Omni) generation engine using the Interactions REST API via requests.
+
+Note: Google deprecated ``gemini-omni-1.1-flash`` and routes requests to
+``gemini-omni-1.2-flash`` at 1.2 Flash rates (https://ai.google.dev/gemini-api/docs/omni).
+The default model is ``gemini-omni-1.2-flash`` and remains user-configurable.
+"""
+from __future__ import annotations
+
+import base64
+import math
+import os
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlparse, urlunparse
+
+import requests
+
+from agents.video_gen.defaults import (
+    DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
+    DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
+    DEFAULT_GOOGLE_VIDEO_MAX_CLIPS,
+    DEFAULT_GOOGLE_VIDEO_MODEL,
+    DEFAULT_GOOGLE_VIDEO_RESOLUTION,
+    GOOGLE_VIDEO_DEFAULT_DURATION_S,
+    GOOGLE_VIDEO_MAX_DURATION_S,
+    GOOGLE_VIDEO_MIN_DURATION_S,
+    GOOGLE_VIDEO_POLL_INTERVAL_S,
+    GOOGLE_VIDEO_POLL_TIMEOUT_S,
+    VALID_GOOGLE_VIDEO_RESOLUTIONS,
+    clamp_scene_duration_s,
+)
+from agents.video_gen.probe import probe_video
+from agents.video_gen.providers.base import (
+    Capabilities,
+    CharacterModel,
+    ClipInfo,
+    VideoProvider,
+    register_provider,
+)
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_API_HOST = "generativelanguage.googleapis.com"
+_COST_EPSILON = 1e-9
+
+
+def _redact_key(text: str, api_key: Optional[str]) -> str:
+    """Redact API key from any string before raising or logging errors."""
+    if not text:
+        return ""
+    out = str(text)
+    if api_key and len(api_key) >= 4:
+        out = out.replace(api_key, "***REDACTED***")
+    return out
+
+
+def _resolve_gemini_api_key(explicit_key: Optional[str] = None) -> str:
+    """Resolve GEMINI_API_KEY from explicit value, AI Settings store, or environment."""
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+
+    key: Optional[str] = None
+    try:
+        from core.settings.service import resolve_api_key
+
+        key = resolve_api_key("GEMINI_API_KEY")
+    except Exception:
+        key = None
+
+    if not key:
+        env_val = os.getenv("GEMINI_API_KEY")
+        if env_val and env_val.strip():
+            key = env_val.strip()
+
+    if not key:
+        raise ValueError("GEMINI_API_KEY is missing. Configure it in AI Settings or .env")
+
+    return key
+
+
+def _load_video_settings() -> Dict[str, Any]:
+    """Load effective video settings from core.settings.service when available."""
+    try:
+        from core.settings.service import get_video_settings
+
+        settings = get_video_settings()
+        return settings if isinstance(settings, dict) else {}
+    except Exception:
+        return {}
+
+
+def _strip_model_prefix(model_name: str) -> str:
+    """Remove leading 'models/' prefix from a Gemini model identifier."""
+    clean = model_name.strip()
+    if clean.startswith("models/"):
+        return clean[len("models/"):]
+    return clean
+
+
+def _extract_file_id(video_uri: str) -> str:
+    """Extract FILE_ID from a Gemini Files API URI (stripping :download and query string)."""
+    parsed = urlparse(video_uri.strip())
+    path = parsed.path or ""
+    if ":download" in path:
+        path = path.split(":download", 1)[0]
+    path = path.rstrip("/")
+    if "/files/" in path:
+        file_id = path.split("/files/", 1)[1].split("/", 1)[0].strip()
+    else:
+        file_id = path.rsplit("/", 1)[-1].strip()
+    if not file_id:
+        raise RuntimeError(f"Could not extract Gemini file ID from video URI: {video_uri}")
+    return file_id
+
+
+def _normalize_download_url(video_uri: str) -> str:
+    """Ensure Google Files API download URIs end with :download?alt=media."""
+    parsed = urlparse(video_uri.strip())
+    host = (parsed.hostname or "").lower()
+    if host != GEMINI_API_HOST:
+        return video_uri.strip()
+
+    path = parsed.path
+    query = parsed.query
+    if ":download" not in path:
+        path = path.rstrip("/") + ":download"
+    if "alt=media" not in query:
+        query = f"{query}&alt=media" if query else "alt=media"
+    return urlunparse(parsed._replace(path=path, query=query))
+
+
+def _parse_file_state(data: Dict[str, Any]) -> str:
+    """Extract uppercase file processing state from string or dict response shapes."""
+    raw_state = data.get("state")
+    if isinstance(raw_state, dict):
+        return str(raw_state.get("name", "")).strip().upper()
+    if isinstance(raw_state, str):
+        return raw_state.strip().upper()
+    return ""
+
+
+def _parse_interaction_video(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Extract video content item ('data' or 'uri') from an Interactions API response."""
+    steps = payload.get("steps")
+    if not isinstance(steps, list):
+        raise RuntimeError("Gemini Omni response did not include a 'steps' list.")
+
+    for step in steps:
+        if not isinstance(step, dict) or step.get("type") != "model_output":
+            continue
+        content = step.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "video":
+                continue
+            if item.get("data"):
+                return {"data": str(item["data"])}
+            if item.get("uri"):
+                return {"uri": str(item["uri"])}
+
+    raise RuntimeError(
+        "Gemini Omni response did not contain a video output item with 'data' or 'uri'."
+    )
+
+
+def list_google_video_models(api_key: Optional[str] = None, timeout_s: int = 30) -> List[str]:
+    """Query Gemini REST API for available Gemini Omni models (supports nextPageToken)."""
+    resolved_key = _resolve_gemini_api_key(api_key)
+    url = f"{GEMINI_API_BASE}/models"
+    headers = {"x-goog-api-key": resolved_key}
+
+    seen_models = set()
+    seen_tokens = set()
+    omni_models: List[str] = []
+    page_token: Optional[str] = None
+
+    while True:
+        params: Dict[str, str] = {}
+        if page_token:
+            params["pageToken"] = page_token
+        try:
+            resp = requests.get(
+                url,
+                headers=headers,
+                params=params or None,
+                timeout=timeout_s,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to list Gemini Omni models from Gemini API: "
+                f"{_redact_key(str(exc), resolved_key)}"
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Gemini models list failed (HTTP {resp.status_code}): "
+                f"{_redact_key(resp.text, resolved_key)}"
+            )
+
+        payload = resp.json() or {}
+        raw_models = payload.get("models", [])
+        if isinstance(raw_models, list):
+            for entry in raw_models:
+                if not isinstance(entry, dict):
+                    continue
+                raw_name = str(entry.get("name", "")).strip()
+                if not raw_name:
+                    continue
+                stripped = _strip_model_prefix(raw_name)
+                if "omni" in stripped.lower() and stripped not in seen_models:
+                    seen_models.add(stripped)
+                    omni_models.append(stripped)
+
+        next_token = payload.get("nextPageToken")
+        if not next_token or not isinstance(next_token, str):
+            break
+        if next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+
+    return omni_models
+
+
+def check_google_video_cost_cap(
+    durations_s: Sequence[int],
+    max_clips: int = DEFAULT_GOOGLE_VIDEO_MAX_CLIPS,
+    cost_cap_usd: float = DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
+    cost_per_second_usd: float = DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
+) -> float:
+    """Validate planned clip count and estimated total cost against configured caps.
+
+    Returns estimated total cost in USD (rounded to 4 decimals); raises ValueError otherwise.
+    """
+    clip_count = len(durations_s)
+    total_seconds = sum(clamp_scene_duration_s(d) for d in durations_s)
+    estimated_cost = total_seconds * float(cost_per_second_usd)
+    rounded_cost = round(estimated_cost, 4)
+
+    if clip_count > int(max_clips):
+        raise ValueError(
+            f"Google Video cost guard refused generation: {clip_count} clips exceeds "
+            f"google_video_max_clips limit of {int(max_clips)} "
+            f"(total {total_seconds}s, estimated cost ${rounded_cost:.2f}, "
+            f"cap ${float(cost_cap_usd):.2f})."
+        )
+
+    if estimated_cost > float(cost_cap_usd) + _COST_EPSILON:
+        raise ValueError(
+            f"Google Video cost guard refused generation: {total_seconds}s x "
+            f"${float(cost_per_second_usd):.2f}/s = ${rounded_cost:.2f} exceeds "
+            f"google_video_cost_cap_usd of ${float(cost_cap_usd):.2f} "
+            f"(google_video_max_clips limit {int(max_clips)})."
+        )
+
+    return rounded_cost
+
+
+class GoogleVideoProvider(VideoProvider):
+    """Generates 9:16 video clips via the Gemini Omni Interactions REST API."""
+
+    def __init__(
+        self,
+        google_video_model: Optional[str] = None,
+        resolution: Optional[str] = None,
+        cost_per_second_usd: Optional[float] = None,
+        max_clips: Optional[int] = None,
+        cost_cap_usd: Optional[float] = None,
+        poll_interval_s: float = GOOGLE_VIDEO_POLL_INTERVAL_S,
+        poll_timeout_s: float = GOOGLE_VIDEO_POLL_TIMEOUT_S,
+        request_timeout_s: float = 180.0,
+        retry_backoff_s: float = 1.0,
+    ):
+        super().__init__(
+            name="google_video",
+            capabilities=Capabilities(
+                supports_9x16=True,
+                supports_reference_image=False,
+                native_clip_s=float(GOOGLE_VIDEO_DEFAULT_DURATION_S),
+                max_clip_s=float(GOOGLE_VIDEO_MAX_DURATION_S),
+            ),
+        )
+        self._explicit_model = google_video_model is not None
+        self._explicit_resolution = resolution is not None
+        self._explicit_cost_per_second = cost_per_second_usd is not None
+        self._explicit_max_clips = max_clips is not None
+        self._explicit_cost_cap = cost_cap_usd is not None
+
+        if google_video_model is None:
+            self.google_video_model: Optional[str] = DEFAULT_GOOGLE_VIDEO_MODEL
+        else:
+            cleaned = _strip_model_prefix(google_video_model) if isinstance(google_video_model, str) else ""
+            self.google_video_model = cleaned or None
+
+        self.resolution: str = self._normalize_resolution(
+            DEFAULT_GOOGLE_VIDEO_RESOLUTION if resolution is None else resolution
+        )
+        self.cost_per_second_usd: float = float(
+            DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD
+            if cost_per_second_usd is None
+            else cost_per_second_usd
+        )
+        self.max_clips: int = int(DEFAULT_GOOGLE_VIDEO_MAX_CLIPS if max_clips is None else max_clips)
+        self.cost_cap_usd: float = float(
+            DEFAULT_GOOGLE_VIDEO_COST_CAP_USD if cost_cap_usd is None else cost_cap_usd
+        )
+        self.poll_interval_s: float = float(poll_interval_s)
+        self.poll_timeout_s: float = float(poll_timeout_s)
+        self.request_timeout_s: float = float(request_timeout_s)
+        self.retry_backoff_s: float = float(retry_backoff_s)
+
+        self.resolved_model: Optional[str] = None
+        self.api_key: Optional[str] = None
+        self.clips_generated: int = 0
+        self.accepted_requests: int = 0
+        self.estimated_cost_usd: float = 0.0
+        self.planned_estimated_cost_usd: float = 0.0
+
+    @staticmethod
+    def _normalize_resolution(raw: Any) -> str:
+        res = str(raw or "").strip().lower()
+        if res not in VALID_GOOGLE_VIDEO_RESOLUTIONS:
+            raise ValueError(
+                f"Invalid google_video_resolution '{raw}'. "
+                f"Must be one of {sorted(VALID_GOOGLE_VIDEO_RESOLUTIONS)}."
+            )
+        return res
+
+    def apply_settings(self, settings: Dict[str, Any], override_explicit: bool = False) -> None:
+        """Apply Google Video configuration dictionary (from AI Settings or run overrides)."""
+        if not isinstance(settings, dict):
+            return
+
+        if (override_explicit or not self._explicit_model) and "google_video_model" in settings:
+            raw_model = settings.get("google_video_model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                self.google_video_model = _strip_model_prefix(raw_model)
+            else:
+                self.google_video_model = None
+
+        if (
+            (override_explicit or not self._explicit_resolution)
+            and settings.get("google_video_resolution") is not None
+        ):
+            self.resolution = self._normalize_resolution(settings["google_video_resolution"])
+
+        if (
+            (override_explicit or not self._explicit_cost_per_second)
+            and settings.get("google_video_cost_per_second_usd") is not None
+        ):
+            self.cost_per_second_usd = float(settings["google_video_cost_per_second_usd"])
+
+        if (
+            (override_explicit or not self._explicit_max_clips)
+            and settings.get("google_video_max_clips") is not None
+        ):
+            self.max_clips = int(settings["google_video_max_clips"])
+
+        if (
+            (override_explicit or not self._explicit_cost_cap)
+            and settings.get("google_video_cost_cap_usd") is not None
+        ):
+            self.cost_cap_usd = float(settings["google_video_cost_cap_usd"])
+
+    def check_cost_guard(self, planned_durations_s: Sequence[int]) -> float:
+        """Refuse generation before any HTTP request if clip count or estimated cost exceeds caps."""
+        estimated = check_google_video_cost_cap(
+            durations_s=planned_durations_s,
+            max_clips=self.max_clips,
+            cost_cap_usd=self.cost_cap_usd,
+            cost_per_second_usd=self.cost_per_second_usd,
+        )
+        self.planned_estimated_cost_usd = estimated
+        return estimated
+
+    def get_cost_metadata(self) -> Dict[str, Any]:
+        """Return cost and engine metadata for clips.json reporting."""
+        return {
+            "engine": self.name,
+            "google_video_model": self.resolved_model or self.google_video_model,
+            "google_video_resolution": self.resolution,
+            "estimated_cost_usd": round(self.estimated_cost_usd, 4),
+            "cost_per_second_usd": self.cost_per_second_usd,
+            "accepted_requests": self.accepted_requests,
+            "max_clips": self.max_clips,
+            "cost_cap_usd": self.cost_cap_usd,
+        }
+
+    def _resolve_model(self) -> str:
+        """Probe available Gemini Omni models and validate the configured model."""
+        assert self.api_key is not None
+        available = list_google_video_models(
+            api_key=self.api_key,
+            timeout_s=int(min(self.request_timeout_s, 30)),
+        )
+        if not available:
+            raise RuntimeError(
+                "No Gemini Omni video models are available for the configured GEMINI_API_KEY."
+            )
+
+        if self.google_video_model:
+            configured = _strip_model_prefix(self.google_video_model)
+            if configured not in available:
+                avail_str = ", ".join(available)
+                raise ValueError(
+                    f"Configured google_video_model '{configured}' is not available. "
+                    f"Available Gemini Omni models: [{avail_str}]"
+                )
+            self.resolved_model = configured
+            return configured
+
+        avail_str = ", ".join(available)
+        raise ValueError(
+            f"google_video_model is empty. Set a valid Gemini Omni model. "
+            f"Available Gemini Omni models: [{avail_str}]"
+        )
+
+    def prepare(self, run_ctx: Dict[str, Any], character: CharacterModel) -> None:
+        """Load settings, enforce planned cost cap, resolve API key, and validate model."""
+        _ = character
+        if isinstance(run_ctx, dict) and isinstance(run_ctx.get("video_settings"), dict):
+            self.apply_settings(run_ctx["video_settings"])
+        else:
+            stored_settings = _load_video_settings()
+            if stored_settings:
+                self.apply_settings(stored_settings)
+
+        # Fail before any HTTP calls if planned scenes violate cost guard
+        if isinstance(run_ctx, dict):
+            if run_ctx.get("planned_durations") is not None:
+                self.check_cost_guard(list(run_ctx["planned_durations"]))
+            elif run_ctx.get("planned_clips") is not None:
+                planned_count = int(run_ctx["planned_clips"])
+                self.check_cost_guard([GOOGLE_VIDEO_DEFAULT_DURATION_S] * planned_count)
+
+        self.api_key = _resolve_gemini_api_key()
+        self._resolve_model()
+
+    def _check_running_cap(self, duration_s: int) -> float:
+        """Refuse a scene request if accepting it would exceed max_clips or cost_cap_usd."""
+        scene_cost = duration_s * self.cost_per_second_usd
+        next_count = self.accepted_requests + 1
+        next_total = self.estimated_cost_usd + scene_cost
+
+        if next_count > self.max_clips:
+            raise ValueError(
+                f"Google Video running cost guard refused request: {next_count} requests exceeds "
+                f"google_video_max_clips limit of {self.max_clips}."
+            )
+        if next_total > self.cost_cap_usd + _COST_EPSILON:
+            raise ValueError(
+                f"Google Video running cost guard refused request: cumulative cost "
+                f"${round(self.estimated_cost_usd, 4):.2f} + ${round(scene_cost, 4):.2f} = "
+                f"${round(next_total, 4):.2f} exceeds google_video_cost_cap_usd of "
+                f"${self.cost_cap_usd:.2f}."
+            )
+        return scene_cost
+
+    def generate(
+        self,
+        scene: Dict[str, Any],
+        character: CharacterModel,
+        out_path: Path,
+        target: Optional[Dict[str, Any]] = None,
+    ) -> ClipInfo:
+        """Generate a clip via Gemini Omni Interactions API, fetch/decode video, and probe."""
+        target = target or {}
+        scene_id = scene.get("id", 1)
+
+        if not self.api_key:
+            self.api_key = _resolve_gemini_api_key()
+        if not self.resolved_model:
+            self._resolve_model()
+
+        raw_dur = target.get("duration_s", scene.get("duration_hint_s"))
+        duration_s = clamp_scene_duration_s(raw_dur)
+
+        # Refuse BEFORE sending HTTP POST if accepting this request would exceed caps
+        scene_cost = self._check_running_cap(duration_s)
+
+        prompt_parts: List[str] = []
+        if character and character.locked_block:
+            prompt_parts.append(character.locked_block)
+        visual_prompt = str(scene.get("visual_prompt", "")).strip()
+        if visual_prompt:
+            prompt_parts.append(f"Scene: {visual_prompt}")
+        prompt = "\n\n".join(prompt_parts) or str(scene.get("narration", "")).strip()
+
+        # POST /v1beta/interactions (retries at most once on 429/5xx, NEVER on Timeout)
+        payload = self._post_interaction(prompt=prompt, duration_s=duration_s)
+
+        # Request was accepted (HTTP 2xx): count it toward the running cap immediately,
+        # even if response parsing, file polling, downloading, or probing fails later.
+        self.accepted_requests += 1
+        self.estimated_cost_usd = round(self.estimated_cost_usd + scene_cost, 4)
+
+        video_item = _parse_interaction_video(payload)
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if "data" in video_item:
+            raw_data = video_item["data"].strip()
+            if "," in raw_data and raw_data.startswith("data:"):
+                raw_data = raw_data.split(",", 1)[1]
+            try:
+                video_bytes = base64.b64decode(raw_data)
+            except Exception as exc:
+                raise RuntimeError(f"Failed to decode base64 video data: {exc}") from exc
+            out_path.write_bytes(video_bytes)
+        else:
+            video_uri = video_item["uri"]
+            file_id = _extract_file_id(video_uri)
+            self._wait_for_file_active(file_id)
+            self._download_clip(video_uri=video_uri, dest_path=out_path)
+
+        # Always probe actual video file on disk; never trust API metadata
+        probed_dur, probed_w, probed_h = probe_video(out_path)
+        self.clips_generated += 1
+
+        return ClipInfo(
+            scene_id=scene_id,
+            path=str(out_path),
+            duration_s=probed_dur,
+            width=probed_w,
+            height=probed_h,
+            provider=self.name,
+        )
+
+    def _post_interaction(self, prompt: str, duration_s: int) -> Dict[str, Any]:
+        """POST /v1beta/interactions with at most one retry ONLY on HTTP 429 or 5xx.
+
+        NEVER retries after requests.Timeout / read timeout because the request may
+        already have been accepted and billed.
+        """
+        assert self.api_key is not None and self.resolved_model is not None
+        url = f"{GEMINI_API_BASE}/interactions"
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.resolved_model,
+            "input": prompt,
+            "response_format": {
+                "type": "video",
+                "aspect_ratio": "9:16",
+                "resolution": self.resolution,
+                "duration": f"{duration_s}s",
+                "delivery": "uri",
+            },
+            "background": False,
+            "store": False,
+            "stream": False,
+        }
+
+        max_attempts = 2  # initial attempt + at most 1 retry on 429/5xx
+        for attempt in range(max_attempts):
+            try:
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json=body,
+                    timeout=self.request_timeout_s,
+                )
+            except requests.Timeout as exc:
+                # NEVER retry timeouts: clip may already be billed.
+                raise TimeoutError(
+                    f"Google Video request timed out (not retried to avoid double billing): "
+                    f"{_redact_key(str(exc), self.api_key)}"
+                ) from exc
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Google Video request failed: {_redact_key(str(exc), self.api_key)}"
+                ) from exc
+
+            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                if attempt + 1 < max_attempts:
+                    if self.retry_backoff_s > 0:
+                        time.sleep(self.retry_backoff_s)
+                    continue
+                raise RuntimeError(
+                    f"Google Video generation failed after retry (HTTP {resp.status_code}): "
+                    f"{_redact_key(resp.text, self.api_key)}"
+                )
+
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Google Video generation failed (HTTP {resp.status_code}): "
+                    f"{_redact_key(resp.text, self.api_key)}"
+                )
+
+            data = resp.json() or {}
+            if not isinstance(data, dict):
+                raise RuntimeError("Google Video API returned an invalid JSON payload.")
+            return data
+
+        raise RuntimeError("Google Video generation failed unexpectedly.")
+
+    def _wait_for_file_active(self, file_id: str) -> Dict[str, Any]:
+        """Poll GET /v1beta/files/{file_id} until state is ACTIVE, FAILED, or timeout."""
+        assert self.api_key is not None
+        url = f"{GEMINI_API_BASE}/files/{file_id}"
+        headers = {"x-goog-api-key": self.api_key}
+        deadline = time.monotonic() + self.poll_timeout_s
+
+        while True:
+            try:
+                resp = requests.get(
+                    url,
+                    headers=headers,
+                    timeout=min(self.request_timeout_s, 30.0),
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Google Video file status poll failed for {file_id}: "
+                    f"{_redact_key(str(exc), self.api_key)}"
+                ) from exc
+
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Google Video file status poll failed (HTTP {resp.status_code}): "
+                    f"{_redact_key(resp.text, self.api_key)}"
+                )
+
+            data = resp.json() or {}
+            state = _parse_file_state(data)
+            if state == "ACTIVE":
+                return data
+            if state == "FAILED":
+                err_detail = _redact_key(str(data.get("error", "")), self.api_key)
+                suffix = f": {err_detail}" if err_detail else ""
+                raise RuntimeError(f"Gemini file processing FAILED for {file_id}{suffix}")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Gemini file {file_id} did not become ACTIVE within {self.poll_timeout_s}s "
+                    f"(last state: {state or 'UNKNOWN'})."
+                )
+            time.sleep(min(self.poll_interval_s, remaining))
+
+    def _download_clip(self, video_uri: str, dest_path: Path) -> None:
+        """Download clip bytes, sending x-goog-api-key ONLY to generativelanguage.googleapis.com."""
+        assert self.api_key is not None
+        download_url = _normalize_download_url(video_uri)
+        host = (urlparse(download_url).hostname or "").lower()
+        headers = {"x-goog-api-key": self.api_key} if host == GEMINI_API_HOST else None
+
+        try:
+            resp = requests.get(
+                download_url,
+                headers=headers,
+                timeout=self.request_timeout_s,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to download Google Video clip: {_redact_key(str(exc), self.api_key)}"
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Failed to download Google Video clip (HTTP {resp.status_code}): "
+                f"{_redact_key(resp.text, self.api_key)}"
+            )
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(resp.content)
+
+
+# Register engine
+register_provider("google_video", GoogleVideoProvider)

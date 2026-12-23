@@ -32,19 +32,25 @@ OPENAI_COMPAT_PRESETS: Dict[str, str] = {
     "Ollama (local)": "http://localhost:11434/v1",
 }
 
-VALID_VIDEO_ENGINES: Set[str] = {"ai_code", "veo", "placeholder"}
-VIDEO_ENGINE_ALIASES: Dict[str, str] = {"claude_code": "ai_code"}
+VALID_VIDEO_ENGINES: Set[str] = {"ai_code", "google_video", "placeholder"}
+VIDEO_ENGINE_ALIASES: Dict[str, str] = {"claude_code": "ai_code", "veo": "google_video"}
 DEFAULT_VIDEO_ENGINE: str = "ai_code"
-DEFAULT_VEO_MAX_CLIPS: int = 5
-DEFAULT_VEO_COST_CAP_USD: float = 5.0
-DEFAULT_VEO_COST_PER_CLIP_USD: float = 0.75
+# Google deprecated gemini-omni-1.1-flash and routes it to gemini-omni-1.2-flash
+# (https://ai.google.dev/gemini-api/docs/omni).
+DEFAULT_GOOGLE_VIDEO_MODEL: str = "gemini-omni-1.2-flash"
+DEFAULT_GOOGLE_VIDEO_RESOLUTION: str = "720p"
+VALID_GOOGLE_VIDEO_RESOLUTIONS: Set[str] = {"360p", "720p", "1080p", "4k"}
+DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD: float = 0.10
+DEFAULT_GOOGLE_VIDEO_MAX_CLIPS: int = 8
+DEFAULT_GOOGLE_VIDEO_COST_CAP_USD: float = 5.0
 
 _VIDEO_ENGINE_FIELDS: Set[str] = {
     "video_engine",
-    "veo_model",
-    "veo_max_clips",
-    "veo_cost_cap_usd",
-    "veo_cost_per_clip_usd",
+    "google_video_model",
+    "google_video_resolution",
+    "google_video_cost_per_second_usd",
+    "google_video_max_clips",
+    "google_video_cost_cap_usd",
 }
 
 NON_SECRET_FIELDS: Set[str] = {
@@ -56,10 +62,11 @@ NON_SECRET_FIELDS: Set[str] = {
     "timeout_s",
     "max_tokens",
     "video_engine",
-    "veo_model",
-    "veo_max_clips",
-    "veo_cost_cap_usd",
-    "veo_cost_per_clip_usd",
+    "google_video_model",
+    "google_video_resolution",
+    "google_video_cost_per_second_usd",
+    "google_video_max_clips",
+    "google_video_cost_cap_usd",
 }
 
 
@@ -227,8 +234,9 @@ def _validate_tier_config(tier_name: str, cfg: Dict[str, Any]) -> Dict[str, Any]
 def normalize_video_engine(engine: str) -> str:
     """Normalize and validate a video engine name.
 
-    Strips and lowercases the input, maps legacy aliases (e.g. 'claude_code' -> 'ai_code'),
-    and validates against VALID_VIDEO_ENGINES. Raises ValueError for unknown engines.
+    Strips and lowercases the input, maps legacy aliases (e.g. 'claude_code' -> 'ai_code',
+    'veo' -> 'google_video'), and validates against VALID_VIDEO_ENGINES.
+    Raises ValueError for unknown engines.
     """
     if not isinstance(engine, str):
         raise ValueError(
@@ -249,27 +257,41 @@ def _validate_video_settings_fields(updates: Dict[str, Any]) -> Dict[str, Any]:
     if "video_engine" in updates and updates["video_engine"] is not None:
         clean["video_engine"] = normalize_video_engine(updates["video_engine"])
 
-    if "veo_model" in updates:
-        raw_model = updates["veo_model"]
+    if "google_video_model" in updates:
+        raw_model = updates["google_video_model"]
         if not isinstance(raw_model, str):
-            raise ValueError("veo_model must be a string")
-        clean["veo_model"] = raw_model.strip()
+            raise ValueError("google_video_model must be a string")
+        clean["google_video_model"] = raw_model.strip()
 
-    if "veo_max_clips" in updates:
-        raw_clips = updates["veo_max_clips"]
+    if "google_video_resolution" in updates:
+        raw_res = updates["google_video_resolution"]
+        if not isinstance(raw_res, str):
+            raise ValueError(
+                f"google_video_resolution must be one of {sorted(VALID_GOOGLE_VIDEO_RESOLUTIONS)}"
+            )
+        res = raw_res.strip().lower()
+        if res not in VALID_GOOGLE_VIDEO_RESOLUTIONS:
+            raise ValueError(
+                f"Invalid google_video_resolution '{raw_res}'. "
+                f"Must be one of {sorted(VALID_GOOGLE_VIDEO_RESOLUTIONS)}."
+            )
+        clean["google_video_resolution"] = res
+
+    if "google_video_max_clips" in updates:
+        raw_clips = updates["google_video_max_clips"]
         if isinstance(raw_clips, bool):
-            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+            raise ValueError("google_video_max_clips must be a positive integer (>= 1)")
         if isinstance(raw_clips, float) and not raw_clips.is_integer():
-            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+            raise ValueError("google_video_max_clips must be a positive integer (>= 1)")
         try:
             clips = int(raw_clips)
         except Exception:
-            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
+            raise ValueError("google_video_max_clips must be a positive integer (>= 1)")
         if clips < 1:
-            raise ValueError("veo_max_clips must be a positive integer (>= 1)")
-        clean["veo_max_clips"] = clips
+            raise ValueError("google_video_max_clips must be a positive integer (>= 1)")
+        clean["google_video_max_clips"] = clips
 
-    for cost_field in ("veo_cost_cap_usd", "veo_cost_per_clip_usd"):
+    for cost_field in ("google_video_cost_cap_usd", "google_video_cost_per_second_usd"):
         if cost_field in updates:
             raw_val = updates[cost_field]
             if isinstance(raw_val, bool):
@@ -300,35 +322,50 @@ def get_video_settings(
     else:
         video_engine = normalize_video_engine(str(raw_engine))
 
-    raw_model = eff.get("veo_model")
-    veo_model = "" if raw_model is None else str(raw_model).strip()
+    raw_model = eff.get("google_video_model")
+    google_video_model = (
+        DEFAULT_GOOGLE_VIDEO_MODEL if raw_model is None else str(raw_model).strip()
+    )
 
-    raw_clips = eff.get("veo_max_clips")
-    veo_max_clips = DEFAULT_VEO_MAX_CLIPS if raw_clips is None else int(raw_clips)
+    raw_res = eff.get("google_video_resolution")
+    if raw_res is None or (isinstance(raw_res, str) and not raw_res.strip()):
+        google_video_resolution = DEFAULT_GOOGLE_VIDEO_RESOLUTION
+    else:
+        res_clean = str(raw_res).strip().lower()
+        google_video_resolution = (
+            res_clean if res_clean in VALID_GOOGLE_VIDEO_RESOLUTIONS else DEFAULT_GOOGLE_VIDEO_RESOLUTION
+        )
 
-    raw_cap = eff.get("veo_cost_cap_usd")
-    veo_cost_cap_usd = DEFAULT_VEO_COST_CAP_USD if raw_cap is None else float(raw_cap)
+    raw_per_sec = eff.get("google_video_cost_per_second_usd")
+    google_video_cost_per_second_usd = (
+        DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD if raw_per_sec is None else float(raw_per_sec)
+    )
 
-    raw_per_clip = eff.get("veo_cost_per_clip_usd")
-    veo_cost_per_clip_usd = DEFAULT_VEO_COST_PER_CLIP_USD if raw_per_clip is None else float(raw_per_clip)
+    raw_clips = eff.get("google_video_max_clips")
+    google_video_max_clips = DEFAULT_GOOGLE_VIDEO_MAX_CLIPS if raw_clips is None else int(raw_clips)
+
+    raw_cap = eff.get("google_video_cost_cap_usd")
+    google_video_cost_cap_usd = DEFAULT_GOOGLE_VIDEO_COST_CAP_USD if raw_cap is None else float(raw_cap)
 
     sources = {
         field: eff_sources.get(field, "default")
         for field in (
             "video_engine",
-            "veo_model",
-            "veo_max_clips",
-            "veo_cost_cap_usd",
-            "veo_cost_per_clip_usd",
+            "google_video_model",
+            "google_video_resolution",
+            "google_video_cost_per_second_usd",
+            "google_video_max_clips",
+            "google_video_cost_cap_usd",
         )
     }
 
     return {
         "video_engine": video_engine,
-        "veo_model": veo_model,
-        "veo_max_clips": veo_max_clips,
-        "veo_cost_cap_usd": veo_cost_cap_usd,
-        "veo_cost_per_clip_usd": veo_cost_per_clip_usd,
+        "google_video_model": google_video_model,
+        "google_video_resolution": google_video_resolution,
+        "google_video_cost_per_second_usd": google_video_cost_per_second_usd,
+        "google_video_max_clips": google_video_max_clips,
+        "google_video_cost_cap_usd": google_video_cost_cap_usd,
         "sources": sources,
     }
 

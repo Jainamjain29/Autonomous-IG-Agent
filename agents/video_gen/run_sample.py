@@ -117,7 +117,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--engine",
         default="ai_code",
-        choices=["ai_code", "claude_code", "veo", "placeholder"],
+        choices=["ai_code", "claude_code", "google_video", "placeholder"],
         help="Video provider engine (claude_code is an alias for ai_code)",
     )
     parser.add_argument("--scenes", type=int, default=3, help="Number of scenes to generate (1-3)")

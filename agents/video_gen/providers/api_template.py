@@ -7,7 +7,7 @@ Machine, or Kling) in a future release.
 NOTE: This template is NOT registered in the provider registry and does not execute
 network calls. Active engines are:
 - ``ai_code`` (default; also aliased as ``claude_code`` for older runs)
-- ``veo`` (direct Gemini REST API implementation in ``providers/veo.py``)
+- ``google_video`` (Gemini Omni Interactions API implementation in ``providers/google_video.py``)
 - ``placeholder`` (local synthetic clips for dry-runs and unit tests)
 """
 from __future__ import annotations

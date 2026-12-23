@@ -388,14 +388,18 @@ with tab_agents:
                 st.markdown("### 🎬 Video Engine")
                 vs = get_video_settings("local")
                 vs_sources = vs.get("sources", {})
-                engine_options = ["ai_code", "veo", "placeholder"]
+                engine_options = ["ai_code", "google_video", "placeholder"]
                 engine_labels = {
                     "ai_code": "AI-Coded Animation (ai_code)",
-                    "veo": "Google Veo REST API (veo)",
+                    "google_video": "Gemini Omni Video API (google_video)",
                     "placeholder": "Placeholder (placeholder)",
                 }
                 current_engine = vs.get("video_engine", "ai_code")
                 engine_idx = engine_options.index(current_engine) if current_engine in engine_options else 0
+
+                resolution_options = ["360p", "720p", "1080p", "4k"]
+                current_res = vs.get("google_video_resolution", "720p")
+                res_idx = resolution_options.index(current_res) if current_res in resolution_options else 1
 
                 ve_col1, ve_col2 = st.columns(2)
                 with ve_col1:
@@ -406,33 +410,39 @@ with tab_agents:
                         format_func=lambda opt: engine_labels.get(opt, opt),
                         key="video_gen_engine",
                     )
-                    veo_model_input = st.text_input(
-                        f"Veo Model [{vs_sources.get('veo_model', 'default')}]",
-                        value=vs.get("veo_model", ""),
-                        placeholder="Leave blank to probe/auto-select, or enter model from list probe",
-                        key="video_gen_veo_model",
+                    google_video_model_input = st.text_input(
+                        f"Google Video Model [{vs_sources.get('google_video_model', 'default')}]",
+                        value=vs.get("google_video_model", "gemini-omni-1.2-flash"),
+                        placeholder="e.g. gemini-omni-1.2-flash",
+                        key="video_gen_google_video_model",
+                    )
+                    google_video_resolution_input = st.selectbox(
+                        f"Google Video Resolution [{vs_sources.get('google_video_resolution', 'default')}]",
+                        options=resolution_options,
+                        index=res_idx,
+                        key="video_gen_google_video_resolution",
                     )
                 with ve_col2:
-                    veo_max_clips_input = st.number_input(
-                        f"Veo Max Clips per Run [{vs_sources.get('veo_max_clips', 'default')}]",
+                    google_video_max_clips_input = st.number_input(
+                        f"Google Video Max Clips per Run [{vs_sources.get('google_video_max_clips', 'default')}]",
                         min_value=1,
                         step=1,
-                        value=int(vs.get("veo_max_clips", 5)),
-                        key="video_gen_veo_max_clips",
+                        value=int(vs.get("google_video_max_clips", 8)),
+                        key="video_gen_google_video_max_clips",
                     )
-                    veo_cost_cap_input = st.number_input(
-                        f"Veo Cost Cap USD per Run [{vs_sources.get('veo_cost_cap_usd', 'default')}]",
+                    google_video_cost_cap_input = st.number_input(
+                        f"Google Video Cost Cap USD per Run [{vs_sources.get('google_video_cost_cap_usd', 'default')}]",
                         min_value=0.0,
                         step=0.25,
-                        value=float(vs.get("veo_cost_cap_usd", 5.0)),
-                        key="video_gen_veo_cost_cap_usd",
+                        value=float(vs.get("google_video_cost_cap_usd", 5.0)),
+                        key="video_gen_google_video_cost_cap_usd",
                     )
-                    veo_cost_per_clip_input = st.number_input(
-                        f"Veo Estimated Cost per Clip USD [{vs_sources.get('veo_cost_per_clip_usd', 'default')}]",
+                    google_video_cost_per_sec_input = st.number_input(
+                        f"Google Video Cost per Second USD [{vs_sources.get('google_video_cost_per_second_usd', 'default')}]",
                         min_value=0.0,
-                        step=0.05,
-                        value=float(vs.get("veo_cost_per_clip_usd", 0.75)),
-                        key="video_gen_veo_cost_per_clip_usd",
+                        step=0.01,
+                        value=float(vs.get("google_video_cost_per_second_usd", 0.10)),
+                        key="video_gen_google_video_cost_per_second_usd",
                     )
 
                 if st.button("💾 Save Video Engine Settings", key="save_video_engine_btn"):
@@ -440,10 +450,11 @@ with tab_agents:
                         save_video_settings(
                             {
                                 "video_engine": selected_engine,
-                                "veo_model": veo_model_input.strip(),
-                                "veo_max_clips": int(veo_max_clips_input),
-                                "veo_cost_cap_usd": float(veo_cost_cap_input),
-                                "veo_cost_per_clip_usd": float(veo_cost_per_clip_input),
+                                "google_video_model": google_video_model_input.strip(),
+                                "google_video_resolution": google_video_resolution_input,
+                                "google_video_cost_per_second_usd": float(google_video_cost_per_sec_input),
+                                "google_video_max_clips": int(google_video_max_clips_input),
+                                "google_video_cost_cap_usd": float(google_video_cost_cap_input),
                             },
                             user_id="local",
                         )
