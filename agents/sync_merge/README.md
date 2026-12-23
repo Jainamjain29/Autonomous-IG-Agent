@@ -28,3 +28,7 @@ In existing-video mode the runner skips this agent.
   ]
 }
 ```
+
+## Audio Replacement & QC Encoding Guarantees
+- Input clips produced by external engines (such as `google_video` / Gemini Omni) may contain their own audio track. Sync & Merge maps **only** the generated voiceover audio into `sync_merge/final_video.mp4` (verified by `tests/agents/sync_merge/test_audio_replacement.py`).
+- Final MP4 output uses `-movflags +faststart` so normal-mode QC faststart checks pass out of the box.

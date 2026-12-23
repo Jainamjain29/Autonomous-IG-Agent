@@ -238,9 +238,24 @@ Before committing any agent step:
    - Approval UI and Posting agent must parse `ai_review.suggestions` as an array of structured objects (`[{"area": str, "suggestion": str}]`), not as a plain string.
 
 ### Video Generation Engines (`agents/video_gen`)
-- **`ai_code` (default; rename of `claude_code`, alias `"claude_code"` kept for old runs):** LLM writes an HTML animation rendered locally via Playwright. Uses whatever model AI Settings configures for `video_gen`.
-- **`veo`:** Direct Gemini API REST video generation with model-list probing (no hard-coded model name), LRO polling with timeout, real probe, and per-run max clips + cost cap guard (estimated cost recorded in `clips.json`).
+- **`ai_code` (default; alias `"claude_code"` kept for old runs):** LLM writes an HTML animation rendered locally via Playwright. Uses whatever model AI Settings configures for `video_gen` (no model hard-coded).
+- **`google_video` (alias `"veo"` kept for old settings/runs):** Gemini Omni Interactions REST API (`POST /v1beta/interactions` with `x-goog-api-key` header, never in URLs). Default model `gemini-omni-1.2-flash` (per Google's live docs, `gemini-omni-1.1-flash` is deprecated and routes to `1.2-flash`); editable and checked against the live `/v1beta/models` list. Supports inline base64 `"data"` and Files API `"uri"` polling (`GET /v1beta/files/{id}` until `ACTIVE`). Duration rounded UP (`math.ceil`) and clamped to 3–10s. Pre-flight + running cost guard (`max_clips=8`, `cost_per_second_usd=0.10`, `cost_cap_usd=5.0`). Retries at most once on 429/5xx only; never retries after timeout. `ENGINE_RETRIES["google_video"] = 0`. Estimated cost written to `video_gen/clips.json`.
 - **`api_template`:** Documented skeleton for Runway / Luma / Kling later (no implementation).
 - **`placeholder`:** Tests and dry runs only.
 - **Engine resolution order:** `RunSpec.video_engine` (run override) > per-user setting in `core/settings` > default (`"ai_code"`).
 - **Legacy removal:** The legacy browser-based VideoFX scraper and `setup_browser.bat` have been removed.
+
+### Core Lifecycle, Env Loader & Dashboard (Prompt 2)
+- **Central `.env` Loader (`core/env.py`):** Loads `<project_root>/.env` once without overriding existing env vars, from any working directory. Opt-out via `IG_AGENT_DISABLE_DOTENV=1` (set in `tests/__init__.py`).
+- **Safe Pipeline Lifecycle (`core/pipeline.py`, `core/runfolder.py`):**
+  - `create_run` (status `CREATED`) split from `execute_run` and `resume_run` (restarts from first non-`ok`/`skipped` stage reusing finished outputs).
+  - Atomic `run.json` writes (temp file + `os.replace`) with worker PID & heartbeat; dead `RUNNING` workers report as `INTERRUPTED`.
+  - `approve()` stores SHA-256 digests of `content/plan.json` and the final video in `approval.json`; `publish()` refuses if either changed or went missing.
+  - `reject(run_id, reason)` sets `REJECTED` (cannot be published).
+  - `publish(run_id, dry_run=False, confirm_retry_publishing=False)` returns to `APPROVED` on dry run (logs `dry_run` event) or when all platforms are skipped; sets `COMPLETED` only when ≥1 platform is `"published"` and 0 failed; refuses `REJECTED`, `COMPLETED`, and unconfirmed stuck `PUBLISHING` runs.
+  - CLI: `python -m core.pipeline new [--video-engine] | execute | resume | approve | reject | publish [--dry-run] [--confirm-retry-publishing] | status | list`.
+- **Model Checker (`python -m core.llm.check_models`):** Read-only check verifying each primary/backup Gemini model in `config/agents.yaml` against `/v1beta/models` (header auth, never prints key).
+- **Dashboard (`dashboard/app.py`, `start.bat`):** Unified Streamlit 1.32.0 app bound to `localhost` with pages **New Run** (4 modes, UUID uploads, `google_video` max-cost preview, background subprocess worker), **Runs & Approval** (12-hour IST timestamps, plain-language errors, video preview, pre-approval edits that re-run QC and invalidate prior approval, structured `ai_review.suggestions`, two-step publish confirmation), and **AI Settings** (embeds `dashboard/ai_settings.py` untouched).
+- **Discovery Guard (`tests/core/test_discovery_guard.py`):** `tests/core/__init__.py` added and duplicate `tests/test_core_*.py` wrappers removed so every file in `tests/core/` runs exactly once.
+- **End-to-End Integration Suite (`tests/integration/test_e2e_pipeline.py`):** Runs all 5 real agents offline with `FakeLLM`, `placeholder`, audible fake voice, fake transcriber, and fake IG adapter.
+

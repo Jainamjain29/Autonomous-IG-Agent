@@ -42,3 +42,7 @@ The Content Agent is responsible for brainstorming topics, writing the narration
   }
 }
 ```
+
+## Pipeline & Runtime Notes
+- Executed via `core.pipeline` (`create_run` → `execute_run` / `resume_run`). All AI calls route through `core.llm.complete(agent="content", ...)` using the central `core/env.py` loader and AI Settings configuration.
+- Editing caption, hashtags, or YouTube title/description from `dashboard/app.py` updates `content/plan.json`, invalidates any prior approval, and re-runs QC before approval is allowed.

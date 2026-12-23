@@ -35,3 +35,11 @@ The Posting Agent takes an approved video and publishes it across target social 
 - `dry_run`: Dry run validation succeeded; no network call or publishing performed.
 
 *Read compatibility*: When reading an existing `posting/result.json`, legacy status `ok` is treated as `published` (skipped as already published, never double-posted) and normalized to `published` in any updated output.
+
+## Pipeline Safety Gates
+- `core.pipeline.publish(run_id, dry_run=..., confirm_retry_publishing=...)` enforces:
+  - Refuses `REJECTED`, `COMPLETED`, and unconfirmed stuck `PUBLISHING` runs (requiring explicit confirmation after checking Instagram).
+  - Verifies SHA-256 digests of `content/plan.json` and the final video against `approval.json`.
+  - Dry runs return the run to `APPROVED` and log a `dry_run` event.
+  - `COMPLETED` is set only when ≥1 platform is `"published"` and 0 failed; all-skipped runs return to `APPROVED`.
+- In `dashboard/app.py`, publishing requires a two-step confirmation naming the target account and platforms, and is disabled while a publish is running.

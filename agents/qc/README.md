@@ -53,3 +53,8 @@ When running in existing-video mode (`spec.mode == "video"`):
 - `video_faststart_instagram` check is downgraded to `severity: "warn"` (detail includes fix: `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`).
 - Scene timings and narration word coverage checks are skipped and recorded as `passed: true` with detail `"skipped – existing video mode"`.
 - Subtitle checks are downgraded to `severity: "warn"` only (burned-in subtitles cannot be reliably detected).
+
+## Dashboard & Approval Integration
+- `dashboard/app.py` splits checks into Blockers and Warnings and renders `ai_review.suggestions` as structured `{"area", "suggestion"}` items.
+- Editing plan metadata in the dashboard re-runs `QCAgent` immediately; the **Approve** button remains disabled until `qc/report.json` reports `passed: true`.
+- Silent audio tracks are blocked by QC; offline tests must supply an audible tone (see `tests/integration/test_e2e_pipeline.py`).
