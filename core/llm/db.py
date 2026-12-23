@@ -15,6 +15,8 @@ from typing import Optional
 def get_core_db_path(db_path: Optional[str | Path] = None) -> Path:
     if db_path is not None:
         return Path(db_path)
+    from core.env import load_project_env
+    load_project_env()
     env_path = os.getenv("CORE_DB_PATH")
     if env_path:
         return Path(env_path)

@@ -1,65 +1,107 @@
-"""Pipeline orchestrator for multi-agent execution."""
+"""Pipeline orchestrator for multi-agent execution, approval integrity, and safe publishing."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from core.contracts import AgentError, AgentResult, AgentTask, RunSpec
+from core.env import PROJECT_ROOT, load_project_env
 from core.registry import get_agent
 from core.runfolder import (
     append_event,
+    clear_worker,
     create_run,
+    detect_interrupted,
     get_run_dir,
+    list_runs,
     load_run,
+    record_worker_heartbeat,
+    record_worker_start,
     save_run,
     update_stage_status,
 )
 
 
-def run_pipeline(
+def sha256_file(path: Union[str, Path]) -> str:
+    """Compute hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_final_video_path(run_dir: Path, spec: RunSpec) -> Optional[Path]:
+    """Locate the final video file for a run if available."""
+    if spec.mode.lower() == "video" and spec.video_path:
+        vp = Path(spec.video_path)
+        if vp.is_absolute():
+            return vp
+        if (run_dir / vp).exists():
+            return run_dir / vp
+        if (PROJECT_ROOT / vp).exists():
+            return PROJECT_ROOT / vp
+        return vp
+
+    sync_out = run_dir / "sync_merge" / "output.json"
+    if not sync_out.exists():
+        return None
+    try:
+        with open(sync_out, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        rel = data.get("video_path")
+        if not rel:
+            return None
+        vp = Path(rel)
+        if vp.is_absolute():
+            return vp
+        if (run_dir / vp).exists():
+            return run_dir / vp
+        if (run_dir.parent / vp).exists():
+            return run_dir.parent / vp
+        if (PROJECT_ROOT / vp).exists():
+            return PROJECT_ROOT / vp
+        return run_dir / vp
+    except Exception:
+        return None
+
+
+def _get_stage_sequence(spec: RunSpec) -> List[str]:
+    if spec.mode.lower() == "video":
+        return ["content", "qc"]
+    return ["content", "video_gen", "sync_merge", "qc"]
+
+
+def _execute_stages(
+    run_id: str,
+    run_dir: Path,
     spec: RunSpec,
-    base_dir: Union[str, Path] = "runs",
-    run_id: Optional[str] = None,
+    stages: List[str],
+    inputs: Dict[str, Any],
 ) -> str:
-    """Execute stages up to human approval (STOP at PENDING_APPROVAL).
-    
-    Stages:
-    1. content
-    2. video_gen (skipped if mode == 'video')
-    3. sync_merge (skipped if mode == 'video')
-    4. qc
-    -> STOP at PENDING_APPROVAL
-    """
-    if run_id is None:
-        run_id = create_run(spec, base_dir=base_dir)
-
-    run_dir = get_run_dir(run_id, base_dir=base_dir)
-    inputs: Dict[str, Any] = {}
-
-    # Define stage sequence based on mode
+    """Execute given stages sequentially, updating run.json and halting on failure or QC."""
     is_video_mode = spec.mode.lower() == "video"
-    if is_video_mode:
-        stages = ["content", "qc"]
-    else:
-        stages = ["content", "video_gen", "sync_merge", "qc"]
 
-    # Mark skipped stages in run.json if in video mode
+    # Mark skipped stages in video mode if not already marked
     if is_video_mode:
-        for skipped_stage in ["video_gen", "sync_merge"]:
-            update_stage_status(
-                run_dir,
-                skipped_stage,
-                "skipped",
-                summary="Skipped due to video mode",
-            )
+        meta = load_run(run_dir)
+        for skipped_stage in ("video_gen", "sync_merge"):
+            if meta.get("stages", {}).get(skipped_stage, {}).get("status") not in ("skipped", "ok"):
+                update_stage_status(
+                    run_dir,
+                    skipped_stage,
+                    "skipped",
+                    summary="Skipped due to video mode",
+                )
 
-    # Execute active pipeline stages
     for stage_name in stages:
-        update_stage_status(run_dir, stage_name, "running")
+        record_worker_heartbeat(run_dir)
+        update_stage_status(run_dir, stage_name, "running", error="")
         try:
             agent = get_agent(stage_name)
         except Exception as e:
@@ -72,7 +114,7 @@ def run_pipeline(
             run_id=run_id,
             run_dir=str(run_dir),
             spec=spec,
-            inputs=inputs,
+            inputs=dict(inputs),
         )
 
         try:
@@ -109,6 +151,7 @@ def run_pipeline(
                 stage_name,
                 "ok",
                 summary=result.summary,
+                error="",
                 outputs=result.outputs,
             )
             inputs[stage_name] = result.outputs
@@ -120,7 +163,6 @@ def run_pipeline(
         _mark_run_failed(run_dir, "QC stage did not pass successfully")
         return run_id
 
-    # Check qc/report.json if available
     qc_report_path = run_dir / "qc" / "report.json"
     if qc_report_path.exists():
         try:
@@ -133,11 +175,112 @@ def run_pipeline(
             _mark_run_failed(run_dir, f"Failed to parse QC report: {e}")
             return run_id
 
-    # Pipeline successfully completed generation -> halt for human review
     run_meta["status"] = "PENDING_APPROVAL"
+    run_meta.pop("error", None)
+    run_meta.pop("interrupted_reason", None)
     save_run(run_dir, run_meta)
     append_event(run_dir, "pending_approval", {"message": "Pipeline halted for human review."})
     return run_id
+
+
+def execute_run(
+    run_id: str,
+    base_dir: Union[str, Path] = "runs",
+) -> str:
+    """Execute a created run from the first stage through QC, halting at PENDING_APPROVAL."""
+    run_dir = get_run_dir(run_id, base_dir=base_dir)
+    run_meta = detect_interrupted(load_run(run_dir))
+
+    status = run_meta.get("status")
+    if status in ("COMPLETED", "APPROVED", "REJECTED", "PUBLISHING"):
+        raise RuntimeError(f"Cannot execute run '{run_id}': status is '{status}'.")
+
+    spec = RunSpec.from_dict(run_meta.get("spec", {}))
+    stages = _get_stage_sequence(spec)
+
+    run_meta["status"] = "RUNNING"
+    run_meta.pop("error", None)
+    run_meta.pop("interrupted_reason", None)
+    save_run(run_dir, run_meta)
+    record_worker_start(run_dir)
+    append_event(run_dir, "run_started", {"stages": stages})
+
+    try:
+        return _execute_stages(run_id, run_dir, spec, stages, inputs={})
+    finally:
+        clear_worker(run_dir)
+
+
+def resume_run(
+    run_id: str,
+    base_dir: Union[str, Path] = "runs",
+) -> str:
+    """Resume a run from the first stage that is not ok/skipped, reusing finished outputs."""
+    run_dir = get_run_dir(run_id, base_dir=base_dir)
+    run_meta = detect_interrupted(load_run(run_dir))
+
+    status = run_meta.get("status")
+    if status in ("COMPLETED", "APPROVED", "REJECTED", "PUBLISHING"):
+        raise RuntimeError(f"Cannot resume run '{run_id}': status is '{status}'.")
+    if status == "RUNNING":
+        raise RuntimeError(f"Cannot resume run '{run_id}': worker is currently RUNNING.")
+
+    spec = RunSpec.from_dict(run_meta.get("spec", {}))
+    all_stages = _get_stage_sequence(spec)
+    stage_states = run_meta.get("stages", {})
+
+    inputs: Dict[str, Any] = {}
+    remaining_stages: List[str] = []
+    found_incomplete = False
+
+    for stage_name in all_stages:
+        entry = stage_states.get(stage_name, {})
+        st = entry.get("status", "pending")
+        if not found_incomplete and st in ("ok", "skipped"):
+            if st == "ok" and entry.get("outputs"):
+                inputs[stage_name] = entry["outputs"]
+            continue
+        found_incomplete = True
+        remaining_stages.append(stage_name)
+
+    if not remaining_stages:
+        # All pre-approval stages are already ok/skipped; verify QC and re-enter PENDING_APPROVAL.
+        qc_entry = stage_states.get("qc", {})
+        if qc_entry.get("status") == "ok":
+            qc_report_path = run_dir / "qc" / "report.json"
+            if qc_report_path.exists():
+                with open(qc_report_path, "r", encoding="utf-8") as f:
+                    if not json.load(f).get("passed", False):
+                        remaining_stages = ["qc"]
+            if not remaining_stages:
+                run_meta["status"] = "PENDING_APPROVAL"
+                save_run(run_dir, run_meta)
+                return run_id
+        else:
+            remaining_stages = ["qc"]
+
+    run_meta["status"] = "RUNNING"
+    run_meta.pop("error", None)
+    run_meta.pop("interrupted_reason", None)
+    save_run(run_dir, run_meta)
+    record_worker_start(run_dir)
+    append_event(run_dir, "run_resumed", {"from_stage": remaining_stages[0], "remaining": remaining_stages})
+
+    try:
+        return _execute_stages(run_id, run_dir, spec, remaining_stages, inputs=inputs)
+    finally:
+        clear_worker(run_dir)
+
+
+def run_pipeline(
+    spec: RunSpec,
+    base_dir: Union[str, Path] = "runs",
+    run_id: Optional[str] = None,
+) -> str:
+    """Create (if needed) and execute a run up to human approval (PENDING_APPROVAL)."""
+    if run_id is None:
+        run_id = create_run(spec, base_dir=base_dir)
+    return execute_run(run_id, base_dir=base_dir)
 
 
 def _mark_run_failed(run_dir: Path, error_message: str) -> None:
@@ -154,9 +297,9 @@ def approve(
     notes: str = "",
     base_dir: Union[str, Path] = "runs",
 ) -> Dict[str, Any]:
-    """Approve a run awaiting review and write approval.json."""
+    """Approve a run awaiting review and write approval.json with SHA-256 digests."""
     run_dir = get_run_dir(run_id, base_dir=base_dir)
-    run_meta = load_run(run_dir)
+    run_meta = detect_interrupted(load_run(run_dir))
 
     current_status = run_meta.get("status")
     if current_status != "PENDING_APPROVAL":
@@ -164,12 +307,33 @@ def approve(
             f"Cannot approve run '{run_id}': status is '{current_status}', expected 'PENDING_APPROVAL'."
         )
 
+    qc_stage = run_meta.get("stages", {}).get("qc", {})
+    if qc_stage.get("status") != "ok":
+        raise RuntimeError(
+            f"Cannot approve run '{run_id}': QC stage status is '{qc_stage.get('status')}', expected 'ok'."
+        )
+    qc_report = run_dir / "qc" / "report.json"
+    if qc_report.exists():
+        with open(qc_report, "r", encoding="utf-8") as f:
+            if not json.load(f).get("passed", False):
+                raise RuntimeError(f"Cannot approve run '{run_id}': QC report did not pass.")
+
+    spec = RunSpec.from_dict(run_meta.get("spec", {}))
+    plan_path = run_dir / "content" / "plan.json"
+    plan_sha256 = sha256_file(plan_path) if plan_path.exists() else None
+
+    video_path = _resolve_final_video_path(run_dir, spec)
+    video_sha256 = sha256_file(video_path) if (video_path and video_path.exists()) else None
+
     now_utc = datetime.now(timezone.utc).isoformat()
     approval_data = {
         "approved": True,
         "reviewer": reviewer,
         "notes": notes,
         "timestamp": now_utc,
+        "plan_sha256": plan_sha256,
+        "video_sha256": video_sha256,
+        "video_path": str(video_path) if video_path else None,
     }
 
     approval_path = run_dir / "approval.json"
@@ -177,24 +341,152 @@ def approve(
         json.dump(approval_data, f, indent=2)
 
     run_meta["status"] = "APPROVED"
+    run_meta.pop("error", None)
     save_run(run_dir, run_meta)
     append_event(run_dir, "approved", approval_data)
 
     return approval_data
 
 
-def publish(
+def invalidate_approval(
     run_id: str,
+    reason: str = "Artifact edited after approval",
     base_dir: Union[str, Path] = "runs",
-) -> AgentResult:
-    """Execute the posting agent for an approved run.
-    
-    Refuses execution if approval.json is missing or if QC did not pass.
-    """
+) -> None:
+    """Cancel an existing approval and return an APPROVED run to PENDING_APPROVAL."""
     run_dir = get_run_dir(run_id, base_dir=base_dir)
     run_meta = load_run(run_dir)
 
-    # 1. Enforce approval verification
+    approval_path = run_dir / "approval.json"
+    if approval_path.exists():
+        try:
+            with open(approval_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        data["approved"] = False
+        data["invalidated_reason"] = reason
+        data["invalidated_at"] = datetime.now(timezone.utc).isoformat()
+        with open(approval_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+    if run_meta.get("status") == "APPROVED":
+        run_meta["status"] = "PENDING_APPROVAL"
+        save_run(run_dir, run_meta)
+
+    append_event(run_dir, "approval_invalidated", {"reason": reason})
+
+
+def reject(
+    run_id: str,
+    reason: str,
+    reviewer: str = "human",
+    base_dir: Union[str, Path] = "runs",
+) -> Dict[str, Any]:
+    """Reject a run. A REJECTED run can never be published."""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("Rejection reason is required.")
+
+    run_dir = get_run_dir(run_id, base_dir=base_dir)
+    run_meta = detect_interrupted(load_run(run_dir))
+
+    current_status = run_meta.get("status")
+    if current_status in ("COMPLETED", "PUBLISHING"):
+        raise RuntimeError(f"Cannot reject run '{run_id}': status is '{current_status}'.")
+
+    now_utc = datetime.now(timezone.utc).isoformat()
+    rejection_data = {
+        "rejected": True,
+        "reason": clean_reason,
+        "reviewer": reviewer,
+        "timestamp": now_utc,
+    }
+    rejection_path = run_dir / "rejection.json"
+    with open(rejection_path, "w", encoding="utf-8") as f:
+        json.dump(rejection_data, f, indent=2)
+
+    # Ensure any prior approval is revoked
+    approval_path = run_dir / "approval.json"
+    if approval_path.exists():
+        invalidate_approval(run_id, reason=f"Rejected: {clean_reason}", base_dir=base_dir)
+        run_meta = load_run(run_dir)
+
+    run_meta["status"] = "REJECTED"
+    run_meta["error"] = f"Rejected: {clean_reason}"
+    save_run(run_dir, run_meta)
+    append_event(run_dir, "rejected", rejection_data)
+
+    return rejection_data
+
+
+def _verify_approval_hashes(run_dir: Path, spec: RunSpec, approval_data: Dict[str, Any], run_id: str) -> None:
+    expected_plan_hash = approval_data.get("plan_sha256")
+    if expected_plan_hash:
+        plan_path = run_dir / "content" / "plan.json"
+        if not plan_path.exists():
+            raise RuntimeError(
+                f"Publish refused for run '{run_id}': content/plan.json missing since approval."
+            )
+        actual_plan_hash = sha256_file(plan_path)
+        if actual_plan_hash != expected_plan_hash:
+            raise RuntimeError(
+                f"Publish refused for run '{run_id}': content/plan.json changed since approval (sha256 mismatch)."
+            )
+
+    expected_video_hash = approval_data.get("video_sha256")
+    if expected_video_hash:
+        video_path = _resolve_final_video_path(run_dir, spec)
+        if video_path is None or not video_path.exists():
+            recorded = approval_data.get("video_path")
+            if recorded and Path(recorded).exists():
+                video_path = Path(recorded)
+            else:
+                raise RuntimeError(
+                    f"Publish refused for run '{run_id}': final video missing since approval."
+                )
+        actual_video_hash = sha256_file(video_path)
+        if actual_video_hash != expected_video_hash:
+            raise RuntimeError(
+                f"Publish refused for run '{run_id}': final video changed since approval (sha256 mismatch)."
+            )
+
+
+def publish(
+    run_id: str,
+    dry_run: bool = False,
+    confirm_retry_publishing: bool = False,
+    base_dir: Union[str, Path] = "runs",
+) -> AgentResult:
+    """Execute the posting agent for an approved run.
+
+    Safety guarantees:
+    - Refuses REJECTED, COMPLETED, or unconfirmed PUBLISHING runs.
+    - Requires valid approval.json and matching SHA-256 hashes for plan.json and final video.
+    - Requires QC stage ok and report passed.
+    - Dry run always returns status to APPROVED and logs a dry_run event.
+    - COMPLETED is set only when >= 1 platform is 'published' and 0 failed.
+    - If every platform was skipped, returns status to APPROVED with a clear message.
+    """
+    run_dir = get_run_dir(run_id, base_dir=base_dir)
+    run_meta = detect_interrupted(load_run(run_dir))
+    current_status = run_meta.get("status")
+
+    # 1. Status safety guards
+    if current_status == "REJECTED":
+        raise RuntimeError(f"Publish refused for run '{run_id}': run is REJECTED.")
+    if current_status == "COMPLETED":
+        raise RuntimeError(f"Publish refused for run '{run_id}': run is already COMPLETED.")
+    if current_status == "PUBLISHING":
+        if not confirm_retry_publishing:
+            raise RuntimeError(
+                f"Publish refused for run '{run_id}': run is stuck in PUBLISHING "
+                "(may have crashed mid-publish). Check Instagram first to avoid a double post, "
+                "then retry with explicit confirm_retry_publishing=True / --confirm-retry-publishing."
+            )
+        append_event(run_dir, "publish_retry_confirmed", {"dry_run": dry_run})
+
+    # 2. Enforce approval verification
     approval_path = run_dir / "approval.json"
     if not approval_path.exists():
         raise RuntimeError(
@@ -208,7 +500,11 @@ def publish(
             f"Publish refused for run '{run_id}': approval.json does not indicate approval."
         )
 
-    # 2. Enforce QC passed verification
+    # 3. Verify SHA-256 integrity of plan.json and final video
+    spec = RunSpec.from_dict(run_meta.get("spec", {}))
+    _verify_approval_hashes(run_dir, spec, approval_data, run_id)
+
+    # 4. Enforce QC passed verification
     qc_stage = run_meta.get("stages", {}).get("qc", {})
     if qc_stage.get("status") != "ok":
         raise RuntimeError(
@@ -224,17 +520,23 @@ def publish(
                     f"Publish refused for run '{run_id}': QC report failed."
                 )
 
-    # 3. Transition to PUBLISHING and execute posting agent
-    run_meta["status"] = "PUBLISHING"
-    save_run(run_dir, run_meta)
-    update_stage_status(run_dir, "posting", "running")
+    # 5. Transition to PUBLISHING (or keep APPROVED tracked during dry_run)
+    if not dry_run:
+        run_meta["status"] = "PUBLISHING"
+        run_meta.pop("error", None)
+        save_run(run_dir, run_meta)
+        record_worker_start(run_dir)
+        update_stage_status(run_dir, "posting", "running", error="")
+    else:
+        append_event(run_dir, "dry_run_started", {"run_id": run_id})
 
     posting_agent = get_agent("posting")
-    spec = RunSpec.from_dict(run_meta.get("spec", {}))
+    spec_for_posting = RunSpec.from_dict(spec.to_dict())
+    spec_for_posting.extra = {**spec.extra, "dry_run": dry_run}
     task = AgentTask(
         run_id=run_id,
         run_dir=str(run_dir),
-        spec=spec,
+        spec=spec_for_posting,
         inputs={"qc": run_meta.get("stages", {}).get("qc", {}).get("outputs", {})},
     )
 
@@ -242,57 +544,126 @@ def publish(
         result = posting_agent.run(task)
     except Exception as e:
         err_msg = f"Posting agent crashed: {e}"
-        update_stage_status(run_dir, "posting", "failed", error=err_msg)
-        _mark_run_failed(run_dir, err_msg)
+        if dry_run:
+            run_meta = load_run(run_dir)
+            run_meta["status"] = "APPROVED"
+            save_run(run_dir, run_meta)
+            append_event(run_dir, "dry_run", {"status": "failed", "error": err_msg})
+        else:
+            update_stage_status(run_dir, "posting", "failed", error=err_msg)
+            _mark_run_failed(run_dir, err_msg)
+            clear_worker(run_dir)
         return AgentResult(status="failed", error=err_msg)
 
-    if result.status == "ok":
-        update_stage_status(
-            run_dir,
-            "posting",
-            "ok",
-            summary=result.summary,
-            outputs=result.outputs,
-        )
+    if dry_run:
         run_meta = load_run(run_dir)
-        run_meta["status"] = "COMPLETED"
+        run_meta["status"] = "APPROVED"
+        run_meta["last_dry_run_at"] = datetime.now(timezone.utc).isoformat()
         save_run(run_dir, run_meta)
-        append_event(run_dir, "published", {"summary": result.summary})
-    else:
-        err_msg = result.error or "Posting agent failed"
-        update_stage_status(
+        append_event(
             run_dir,
-            "posting",
-            "failed",
-            summary=result.summary,
-            error=err_msg,
-            outputs=result.outputs,
+            "dry_run",
+            {"status": result.status, "summary": result.summary, "error": result.error},
         )
-        _mark_run_failed(run_dir, err_msg)
+        return result
+
+    try:
+        # Evaluate per-platform outcomes from posting/result.json
+        result_file = run_dir / "posting" / "result.json"
+        posts: List[Dict[str, Any]] = []
+        if result_file.exists():
+            with open(result_file, "r", encoding="utf-8") as f:
+                posts = json.load(f).get("posts", []) or []
+
+        norm_statuses = [
+            "published" if p.get("status") == "ok" else str(p.get("status", "")).lower()
+            for p in posts
+        ]
+        published_count = sum(1 for s in norm_statuses if s == "published")
+        failed_count = sum(1 for s in norm_statuses if s == "failed")
+        skipped_count = sum(1 for s in norm_statuses if s == "skipped")
+
+        if result.status == "ok" and published_count >= 1 and failed_count == 0:
+            update_stage_status(
+                run_dir,
+                "posting",
+                "ok",
+                summary=result.summary,
+                error="",
+                outputs=result.outputs,
+            )
+            run_meta = load_run(run_dir)
+            run_meta["status"] = "COMPLETED"
+            run_meta.pop("error", None)
+            save_run(run_dir, run_meta)
+            append_event(run_dir, "published", {"summary": result.summary, "published_count": published_count})
+        elif result.status == "ok" and posts and published_count == 0 and failed_count == 0 and skipped_count == len(posts):
+            msg = "All target platforms were skipped; nothing was published. Run remains APPROVED."
+            update_stage_status(
+                run_dir,
+                "posting",
+                "skipped",
+                summary=msg,
+                error="",
+                outputs=result.outputs,
+            )
+            run_meta = load_run(run_dir)
+            run_meta["status"] = "APPROVED"
+            run_meta["error"] = msg
+            save_run(run_dir, run_meta)
+            append_event(run_dir, "publish_all_skipped", {"message": msg})
+            return AgentResult(status="skipped", outputs=result.outputs, summary=msg)
+        else:
+            err_msg = result.error or (
+                f"Publish did not complete cleanly (published={published_count}, failed={failed_count}, skipped={skipped_count})."
+            )
+            update_stage_status(
+                run_dir,
+                "posting",
+                "failed",
+                summary=result.summary,
+                error=err_msg,
+                outputs=result.outputs,
+            )
+            _mark_run_failed(run_dir, err_msg)
+    finally:
+        clear_worker(run_dir)
 
     return result
 
 
 def get_status(run_id: str, base_dir: Union[str, Path] = "runs") -> Dict[str, Any]:
-    """Retrieve run status summary."""
+    """Retrieve run status summary, marking dead RUNNING workers as INTERRUPTED."""
     run_dir = get_run_dir(run_id, base_dir=base_dir)
-    return load_run(run_dir)
+    return detect_interrupted(load_run(run_dir))
 
 
 def main() -> int:
-    """CLI dispatcher: python -m core.pipeline new|approve|publish|status."""
+    """CLI dispatcher: new|execute|resume|approve|reject|publish|status|list."""
+    load_project_env()
+
     parser = argparse.ArgumentParser(description="Multi-Agent Pipeline CLI")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # new
-    new_parser = subparsers.add_parser("new", help="Create and start a new run")
+    new_parser = subparsers.add_parser("new", help="Create (and optionally execute) a new run")
     new_parser.add_argument("--mode", default="generate", choices=["generate", "script", "character", "video"])
     new_parser.add_argument("--topic", default=None)
     new_parser.add_argument("--script", default=None)
     new_parser.add_argument("--character-text", default=None)
     new_parser.add_argument("--character-image", default=None)
     new_parser.add_argument("--video", default=None, dest="video_path")
+    new_parser.add_argument("--video-engine", default=None, dest="video_engine")
     new_parser.add_argument("--platforms", nargs="+", default=["instagram"])
+    new_parser.add_argument("--create-only", action="store_true", help="Create run folder without executing")
+
+    # execute
+    exec_parser = subparsers.add_parser("execute", help="Execute a created run")
+    exec_parser.add_argument("run_id")
+
+    # resume
+    resume_parser = subparsers.add_parser("resume", help="Resume a failed or interrupted run")
+    resume_parser.add_argument("run_id")
 
     # approve
     approve_parser = subparsers.add_parser("approve", help="Approve a run in PENDING_APPROVAL")
@@ -300,13 +671,28 @@ def main() -> int:
     approve_parser.add_argument("--reviewer", default="human")
     approve_parser.add_argument("--notes", default="")
 
+    # reject
+    reject_parser = subparsers.add_parser("reject", help="Reject a run (prevents publishing)")
+    reject_parser.add_argument("run_id")
+    reject_parser.add_argument("--reason", required=True)
+    reject_parser.add_argument("--reviewer", default="human")
+
     # publish
     publish_parser = subparsers.add_parser("publish", help="Publish an approved run")
     publish_parser.add_argument("run_id")
+    publish_parser.add_argument("--dry-run", action="store_true")
+    publish_parser.add_argument(
+        "--confirm-retry-publishing",
+        action="store_true",
+        help="Explicitly retry a run stuck in PUBLISHING after checking Instagram",
+    )
 
     # status
     status_parser = subparsers.add_parser("status", help="Get status of a run")
     status_parser.add_argument("run_id")
+
+    # list
+    subparsers.add_parser("list", help="List all runs")
 
     args = parser.parse_args()
 
@@ -318,27 +704,59 @@ def main() -> int:
             character_text=args.character_text,
             character_image=args.character_image,
             video_path=args.video_path,
+            video_engine=args.video_engine,
             platforms=args.platforms,
         )
-        run_id = run_pipeline(spec)
+        run_id = create_run(spec)
+        if not args.create_only:
+            execute_run(run_id)
         status_info = get_status(run_id)
         print(f"Run created: {run_id}")
         print(f"Current Status: {status_info.get('status')}")
         return 0
 
+    elif args.subcommand == "execute":
+        execute_run(args.run_id)
+        status_info = get_status(args.run_id)
+        print(f"Run executed: {args.run_id}")
+        print(f"Current Status: {status_info.get('status')}")
+        return 0 if status_info.get("status") == "PENDING_APPROVAL" else 1
+
+    elif args.subcommand == "resume":
+        resume_run(args.run_id)
+        status_info = get_status(args.run_id)
+        print(f"Run resumed: {args.run_id}")
+        print(f"Current Status: {status_info.get('status')}")
+        return 0 if status_info.get("status") == "PENDING_APPROVAL" else 1
+
     elif args.subcommand == "approve":
         app_data = approve(args.run_id, reviewer=args.reviewer, notes=args.notes)
-        print(f"Run {args.run_id} approved: {app_data}")
+        print(f"Run {args.run_id} approved: {json.dumps(app_data)}")
+        return 0
+
+    elif args.subcommand == "reject":
+        rej_data = reject(args.run_id, reason=args.reason, reviewer=args.reviewer)
+        print(f"Run {args.run_id} rejected: {json.dumps(rej_data)}")
         return 0
 
     elif args.subcommand == "publish":
-        res = publish(args.run_id)
-        print(f"Publish result for {args.run_id}: status={res.status}")
-        return 0 if res.status == "ok" else 1
+        res = publish(
+            args.run_id,
+            dry_run=args.dry_run,
+            confirm_retry_publishing=args.confirm_retry_publishing,
+        )
+        print(f"Publish result for {args.run_id}: status={res.status} summary={res.summary}")
+        return 0 if res.status in ("ok", "skipped") else 1
 
     elif args.subcommand == "status":
         info = get_status(args.run_id)
         print(json.dumps(info, indent=2))
+        return 0
+
+    elif args.subcommand == "list":
+        runs = list_runs()
+        for r in runs:
+            print(f"{r.get('run_id')}\t{r.get('status')}\t{r.get('created_at')}\t{r.get('spec', {}).get('topic') or ''}")
         return 0
 
     return 0

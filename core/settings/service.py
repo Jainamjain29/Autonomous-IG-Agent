@@ -142,6 +142,8 @@ def resolve_api_key(
             pass
 
     # 2. Check environment variable (.env)
+    from core.env import load_project_env
+    load_project_env()
     env_val = os.getenv(key_name)
     if env_val and env_val.strip():
         return env_val.strip()
@@ -159,6 +161,8 @@ def get_api_key_status(
     if record is not None:
         return {"status": "saved", "last4": record["last4"], "updated_at": record["updated_at"]}
 
+    from core.env import load_project_env
+    load_project_env()
     env_val = os.getenv(key_name)
     if env_val and env_val.strip():
         stripped = env_val.strip()

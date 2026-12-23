@@ -10,8 +10,8 @@ from cryptography.fernet import Fernet, InvalidToken
 
 def find_dotenv_path() -> Path:
     """Find .env file in project root."""
-    project_root = Path(__file__).resolve().parent.parent.parent
-    return project_root / ".env"
+    from core.env import get_dotenv_path
+    return get_dotenv_path()
 
 
 def get_master_key(custom_key: Optional[str | bytes] = None) -> bytes:
@@ -20,23 +20,12 @@ def get_master_key(custom_key: Optional[str | bytes] = None) -> bytes:
         key_str = custom_key.decode("utf-8") if isinstance(custom_key, bytes) else custom_key
         return key_str.strip().encode("utf-8")
 
+    from core.env import load_project_env
+    load_project_env()
+
     key = os.getenv("SETTINGS_MASTER_KEY")
     if key and key.strip():
         return key.strip().encode("utf-8")
-
-    # Fallback: check .env directly
-    dotenv_path = find_dotenv_path()
-    if dotenv_path.exists():
-        try:
-            with open(dotenv_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("SETTINGS_MASTER_KEY=") and not line.startswith("#"):
-                        val = line.split("=", 1)[1].strip().strip("'\"")
-                        if val:
-                            return val.encode("utf-8")
-        except Exception:
-            pass
 
     raise ValueError("SETTINGS_MASTER_KEY is missing. Run 'python -m core.settings.init_key' to generate one.")
 

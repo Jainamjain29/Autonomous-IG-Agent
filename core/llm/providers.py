@@ -14,7 +14,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from dotenv import load_dotenv
+from core.env import load_project_env
 
 
 class LLMError(Exception):
@@ -38,7 +38,7 @@ def _call_gemini_rest(
     max_tokens: Optional[int] = None,
 ) -> Tuple[str, int, int]:
     """Execute REST call to Google Gemini generateContent."""
-    load_dotenv()
+    load_project_env()
     key = api_key or os.getenv("GEMINI_API_KEY")
     if not key:
         raise LLMError("GEMINI_API_KEY is not set in environment or .env")
@@ -125,7 +125,7 @@ def _call_openai_compat_rest(
     max_tokens: Optional[int] = None,
 ) -> Tuple[str, int, int]:
     """Execute chat completions against an OpenAI-compatible endpoint."""
-    load_dotenv()
+    load_project_env()
     url_base = base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     url = f"{url_base.rstrip('/')}/chat/completions"
     key = api_key or os.getenv("OPENAI_API_KEY", "")
