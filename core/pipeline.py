@@ -846,6 +846,26 @@ def resolve_publish_uncertain(
                 "and return the run to APPROVED."
             )
 
+        result_file = run_dir / "posting" / "result.json"
+        if result_file.exists():
+            with open(result_file, "r", encoding="utf-8") as f:
+                result_data = json.load(f)
+            if isinstance(result_data, dict):
+                posts = result_data.get("posts", [])
+                changed = False
+                note = f"Confirmed not live on Instagram by {reviewer} at {now_utc}"
+                for post in posts:
+                    if isinstance(post, dict) and str(post.get("status", "")).lower() == "unknown":
+                        post["status"] = "failed"
+                        prev_err = str(post.get("error") or "").strip()
+                        post["error"] = f"{note} (previous error: {prev_err})" if prev_err else note
+                        post["resolved_by"] = reviewer
+                        post["resolved_at"] = now_utc
+                        post["resolution"] = "not_live"
+                        changed = True
+                if changed:
+                    _write_json_atomic(result_file, result_data)
+
         update_stage_status(
             run_dir,
             "posting",
@@ -866,6 +886,7 @@ def resolve_publish_uncertain(
                 "confirmed_not_live": True,
                 "reviewer": reviewer,
                 "previous_status": status,
+                "resolved_at": now_utc,
             },
         )
         return run_meta

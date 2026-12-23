@@ -185,6 +185,11 @@ class VideoGenAgent(BaseAgent):
                 "existing_probe": existing_probe,
             })
 
+        planned_scene_ids = [
+            item["scene_id"]
+            for item in scene_plan
+            if item["existing_valid_path"] is None
+        ]
         planned_durations = [
             clamp_scene_duration_s(item["scene"].get("duration_hint_s"))
             for item in scene_plan
@@ -200,7 +205,11 @@ class VideoGenAgent(BaseAgent):
                 engine.load_spend(agent_dir / "spend.json")
             try:
                 if hasattr(engine, "check_cost_guard"):
-                    engine.check_cost_guard(planned_durations)
+                    engine.check_cost_guard(
+                        planned_durations,
+                        total_plan_scenes=len(scenes),
+                        planned_scene_ids=planned_scene_ids,
+                    )
             except Exception as e:
                 err_msg = f"Google Video cost guard refused generation: {e}"
                 _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
@@ -235,6 +244,8 @@ class VideoGenAgent(BaseAgent):
             "agent_dir": agent_dir,
             "planned_clips": scenes_to_generate,
             "planned_durations": planned_durations,
+            "total_plan_scenes": len(scenes),
+            "planned_scene_ids": planned_scene_ids,
             "video_settings": (
                 effective_google_video_settings if engine.name == "google_video" else video_settings
             ),

@@ -26,6 +26,7 @@ from agents.video_gen.defaults import (
     DEFAULT_GOOGLE_VIDEO_MODEL,
     DEFAULT_GOOGLE_VIDEO_RESOLUTION,
     GOOGLE_VIDEO_DEFAULT_DURATION_S,
+    GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE,
     GOOGLE_VIDEO_MAX_DURATION_S,
     GOOGLE_VIDEO_MIN_DURATION_S,
     GOOGLE_VIDEO_POLL_INTERVAL_S,
@@ -260,14 +261,17 @@ def check_google_video_cost_cap(
     cost_per_second_usd: float = DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
     already_spent_usd: float = 0.0,
     already_used_clips: int = 0,
+    total_plan_scenes: Optional[int] = None,
 ) -> float:
-    """Validate planned clip count and estimated total cost against configured caps.
+    """Validate planned scene count and estimated total cost against configured caps.
 
-    Includes any already-spent USD and already-used clip requests (e.g. on resume).
+    ``max_clips`` limits the number of scenes in the plan (not cumulative retry/timeout
+    attempts). Repeat attempts are bounded by ``cost_cap_usd`` and per-scene attempt limits.
     Returns total estimated cost in USD (rounded to 4 decimals); raises ValueError otherwise.
     """
+    _ = already_used_clips  # kept for backward compatibility; repeat attempts are bounded by cost cap & per-scene cap
     clip_count = len(durations_s)
-    total_clip_count = int(already_used_clips) + clip_count
+    plan_scene_count = clip_count if total_plan_scenes is None else int(total_plan_scenes)
     total_seconds = sum(clamp_scene_duration_s(d) for d in durations_s)
     remaining_cost = total_seconds * float(cost_per_second_usd)
     prior_spent = float(already_spent_usd)
@@ -275,19 +279,11 @@ def check_google_video_cost_cap(
     rounded_remaining = round(remaining_cost, 4)
     rounded_total = round(total_estimated, 4)
 
-    if total_clip_count > int(max_clips):
-        if already_used_clips > 0:
-            raise ValueError(
-                f"Google Video cost guard refused generation: {int(already_used_clips)} already "
-                f"attempted + {clip_count} remaining = {total_clip_count} clips exceeds "
-                f"google_video_max_clips limit of {int(max_clips)} "
-                f"(already spent ${round(prior_spent, 4):.2f}, remaining estimated ${rounded_remaining:.2f}, "
-                f"cap ${float(cost_cap_usd):.2f})."
-            )
+    if plan_scene_count > int(max_clips):
         raise ValueError(
-            f"Google Video cost guard refused generation: {clip_count} clips exceeds "
-            f"google_video_max_clips limit of {int(max_clips)} "
-            f"(total {total_seconds}s, estimated cost ${rounded_total:.2f}, "
+            f"Google Video cost guard refused generation: plan has {plan_scene_count} scenes, "
+            f"which exceeds google_video_max_clips limit of {int(max_clips)} "
+            f"(remaining {total_seconds}s, estimated cost ${rounded_total:.2f}, "
             f"cap ${float(cost_cap_usd):.2f})."
         )
 
@@ -501,8 +497,28 @@ class GoogleVideoProvider(VideoProvider):
         self.save_spend()
         return entry
 
-    def check_cost_guard(self, planned_durations_s: Sequence[int]) -> float:
-        """Refuse generation before any HTTP request if clip count or estimated cost exceeds caps."""
+    def attempts_for_scene(self, scene_id: Any) -> int:
+        """Return number of recorded attempts for scene_id in the spend ledger."""
+        target = str(scene_id)
+        return sum(1 for r in self.spend_records if str(r.get("scene_id")) == target)
+
+    def check_cost_guard(
+        self,
+        planned_durations_s: Sequence[int],
+        *,
+        total_plan_scenes: Optional[int] = None,
+        planned_scene_ids: Optional[Sequence[Any]] = None,
+    ) -> float:
+        """Refuse generation before any HTTP request if plan scenes, per-scene attempts, or cost exceed caps."""
+        if planned_scene_ids is not None:
+            for sid in planned_scene_ids:
+                prior = self.attempts_for_scene(sid)
+                if prior >= GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE:
+                    raise ValueError(
+                        f"Google Video cost guard refused generation: scene '{sid}' already has "
+                        f"{prior} recorded attempts (max {GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE} attempts per scene)."
+                    )
+
         estimated = check_google_video_cost_cap(
             durations_s=planned_durations_s,
             max_clips=self.max_clips,
@@ -510,6 +526,7 @@ class GoogleVideoProvider(VideoProvider):
             cost_per_second_usd=self.cost_per_second_usd,
             already_spent_usd=self.spent_usd,
             already_used_clips=self.accepted_or_attempted_requests,
+            total_plan_scenes=total_plan_scenes,
         )
         self.planned_estimated_cost_usd = estimated
         return estimated
@@ -526,6 +543,7 @@ class GoogleVideoProvider(VideoProvider):
             "accepted_requests": self.accepted_requests,
             "accepted_or_attempted_requests": self.accepted_or_attempted_requests,
             "max_clips": self.max_clips,
+            "max_attempts_per_scene": GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE,
             "cost_cap_usd": self.cost_cap_usd,
         }
 
@@ -579,26 +597,36 @@ class GoogleVideoProvider(VideoProvider):
 
         # Fail before any HTTP calls if planned scenes violate cost guard
         if isinstance(run_ctx, dict):
+            total_plan_scenes = run_ctx.get("total_plan_scenes")
+            planned_scene_ids = run_ctx.get("planned_scene_ids")
             if run_ctx.get("planned_durations") is not None:
-                self.check_cost_guard(list(run_ctx["planned_durations"]))
+                self.check_cost_guard(
+                    list(run_ctx["planned_durations"]),
+                    total_plan_scenes=total_plan_scenes,
+                    planned_scene_ids=planned_scene_ids,
+                )
             elif run_ctx.get("planned_clips") is not None:
                 planned_count = int(run_ctx["planned_clips"])
-                self.check_cost_guard([GOOGLE_VIDEO_DEFAULT_DURATION_S] * planned_count)
+                self.check_cost_guard(
+                    [GOOGLE_VIDEO_DEFAULT_DURATION_S] * planned_count,
+                    total_plan_scenes=total_plan_scenes,
+                    planned_scene_ids=planned_scene_ids,
+                )
 
         self.api_key = _resolve_gemini_api_key()
         self._resolve_model()
 
-    def _check_running_cap(self, duration_s: int) -> float:
-        """Refuse a scene request if attempting it would exceed max_clips or cost_cap_usd."""
+    def _check_running_cap(self, duration_s: int, scene_id: Any = None) -> float:
+        """Refuse a scene request if per-scene attempts or cumulative cost would exceed caps."""
+        if scene_id is not None:
+            prior_attempts = self.attempts_for_scene(scene_id)
+            if prior_attempts >= GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE:
+                raise ValueError(
+                    f"Google Video running cost guard refused request: scene '{scene_id}' already has "
+                    f"{prior_attempts} recorded attempts (max {GOOGLE_VIDEO_MAX_ATTEMPTS_PER_SCENE} attempts per scene)."
+                )
         scene_cost = duration_s * self.cost_per_second_usd
-        next_count = self.accepted_or_attempted_requests + 1
         next_total = self.spent_usd + scene_cost
-
-        if next_count > self.max_clips:
-            raise ValueError(
-                f"Google Video running cost guard refused request: {next_count} requests exceeds "
-                f"google_video_max_clips limit of {self.max_clips}."
-            )
         if next_total > self.cost_cap_usd + _COST_EPSILON:
             raise ValueError(
                 f"Google Video running cost guard refused request: cumulative cost "
@@ -628,7 +656,7 @@ class GoogleVideoProvider(VideoProvider):
         duration_s = clamp_scene_duration_s(raw_dur)
 
         # Refuse BEFORE sending HTTP POST if accepting this request would exceed caps
-        scene_cost = self._check_running_cap(duration_s)
+        scene_cost = self._check_running_cap(duration_s, scene_id=scene_id)
 
         prompt_parts: List[str] = []
         if character and character.locked_block:

@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+from unittest import mock
 from unittest.mock import patch
 
 import imageio_ffmpeg
@@ -604,6 +605,115 @@ class TestE2EPipeline(unittest.TestCase):
             pipeline.publish(run_id, dry_run=False, base_dir=self.runs_dir)
         self.assertIn("COMPLETED", str(ctx.exception))
         self.assertEqual(len(self.fake_ig.calls), 1)
+
+
+    def test_real_posting_uncertain_not_live_retry_completes_once(self) -> None:
+        """A1: Real PostingAgent + InstagramAdapter + mocked HTTP: timeout -> PUBLISH_UNCERTAIN -> not live -> publish -> COMPLETED."""
+        import requests
+        from agents.posting.agent import PostingAgent
+        from agents.posting.platforms.instagram import InstagramAdapter
+        from core.registry import register_agent
+
+        self._register_real_agents(tts_fixed_duration_s=2.0)
+        plan = _build_script_plan(self.SCENE_1_SHORT, self.SCENE_2_SHORT, dur1=4.0, dur2=4.0)
+        self.fake_llm.set_response("content", plan)
+
+        # Register real PostingAgent using real InstagramAdapter (no fake adapter!)
+        real_posting = PostingAgent(
+            adapters={"instagram": InstagramAdapter()},
+            lock_path=self.lock_path,
+        )
+        register_agent("posting", real_posting)
+
+        spec = RunSpec(
+            mode="script",
+            topic="Compact magnetic wireless charger",
+            script=f"{self.SCENE_1_SHORT} {self.SCENE_2_SHORT}",
+            video_engine="placeholder",
+            platforms=["instagram"],
+        )
+        run_id = pipeline.run_pipeline(spec, base_dir=self.runs_dir)
+        self.assertEqual(pipeline.get_status(run_id, base_dir=self.runs_dir)["status"], "PENDING_APPROVAL")
+        pipeline.approve(run_id, reviewer="jainam", base_dir=self.runs_dir)
+
+        media_publish_calls = {"attempted": 0, "succeeded": 0}
+        fake_settings = {
+            "META_ACCESS_TOKEN": "IGAA_fake_token_for_test",
+            "IG_USER_ID": "17841400000",
+            "NGROK_AUTHTOKEN": "fake_ngrok_tok",
+            "GRAPH_HOST": "graph.instagram.com",
+            "GRAPH_VERSION": "v26.0",
+        }
+
+        def fake_requests_request(method, url, *args, **kwargs):
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            resp.ok = True
+            url_s = str(url)
+            if method.upper() == "POST":
+                if "/media_publish" in url_s:
+                    media_publish_calls["attempted"] += 1
+                    if media_publish_calls["attempted"] == 1:
+                        raise requests.ReadTimeout("timed out waiting for media_publish")
+                    media_publish_calls["succeeded"] += 1
+                    resp.json.return_value = {"id": "17909999"}
+                    return resp
+                # Container creation
+                resp.json.return_value = {"id": f"container_{media_publish_calls['attempted'] + 1}"}
+                return resp
+            fields = str(kwargs.get("params", {}).get("fields", ""))
+            if "status_code" in fields:
+                resp.json.return_value = {"status_code": "FINISHED"}
+            elif "permalink" in fields:
+                resp.json.return_value = {"permalink": "https://www.instagram.com/reel/recovered/"}
+            else:
+                resp.json.return_value = {"id": "17841400000", "username": "streamovate"}
+            return resp
+
+        fake_httpd = mock.MagicMock()
+        fake_httpd.server_address = ("127.0.0.1", 8999)
+
+        with mock.patch("database.get_setting", side_effect=lambda k: fake_settings.get(k)), \
+             mock.patch("tunnel.start_file_server", return_value=fake_httpd), \
+             mock.patch("tunnel.open_tunnel", return_value="https://fake.ngrok.io"), \
+             mock.patch("tunnel.url_name", return_value="final_video.mp4"), \
+             mock.patch("tunnel.check_public_url", return_value=None), \
+             mock.patch("tunnel.stop", return_value=None), \
+             mock.patch("ig_service.requests.request", side_effect=fake_requests_request), \
+             mock.patch("ig_service.time.sleep", return_value=None):
+            # 1. First publish hits ReadTimeout on media_publish -> PUBLISH_UNCERTAIN
+            first_res = pipeline.publish(run_id, dry_run=False, base_dir=self.runs_dir)
+            self.assertEqual(first_res.status, "failed")
+            self.assertEqual(pipeline.get_status(run_id, base_dir=self.runs_dir)["status"], "PUBLISH_UNCERTAIN")
+            result_file = self.runs_dir / run_id / "posting" / "result.json"
+            res1 = json.loads(result_file.read_text(encoding="utf-8"))
+            self.assertEqual(res1["posts"][0]["status"], "unknown")
+
+            # 2. Confirm not live -> unknown flipped to failed with reviewer & timestamp note -> APPROVED
+            pipeline.resolve_publish_uncertain(
+                run_id,
+                is_published=False,
+                confirmed_not_live=True,
+                reviewer="jainam",
+                base_dir=self.runs_dir,
+            )
+            self.assertEqual(pipeline.get_status(run_id, base_dir=self.runs_dir)["status"], "APPROVED")
+            res_after_resolve = json.loads(result_file.read_text(encoding="utf-8"))
+            self.assertEqual(res_after_resolve["posts"][0]["status"], "failed")
+            self.assertIn("jainam", res_after_resolve["posts"][0]["error"])
+            self.assertTrue(res_after_resolve["posts"][0]["resolved_at"])
+
+            # 3. Retry publish -> succeeds -> COMPLETED with exactly 1 successful media_publish
+            second_res = pipeline.publish(run_id, dry_run=False, base_dir=self.runs_dir)
+            self.assertEqual(second_res.status, "ok", msg=f"Retry failed: {second_res.error}")
+            self.assertEqual(pipeline.get_status(run_id, base_dir=self.runs_dir)["status"], "COMPLETED")
+            res2 = json.loads(result_file.read_text(encoding="utf-8"))
+            self.assertEqual(res2["posts"][0]["status"], "published")
+            self.assertEqual(res2["posts"][0]["platform_post_id"], "17909999")
+            self.assertEqual(res2["posts"][0]["permalink"], "https://www.instagram.com/reel/recovered/")
+
+        self.assertEqual(media_publish_calls["attempted"], 2)
+        self.assertEqual(media_publish_calls["succeeded"], 1)
 
 
 if __name__ == "__main__":

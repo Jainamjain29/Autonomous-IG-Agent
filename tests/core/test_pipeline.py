@@ -533,6 +533,17 @@ class TestPipelineOrchestrator(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_publish_uncertain(run_id2, is_published=False, base_dir=self.base_dir)
 
+        # Seed a sibling 'published' entry to confirm it is preserved untouched
+        res2_path = self.base_dir / run_id2 / "posting" / "result.json"
+        res2_data = json.loads(res2_path.read_text(encoding="utf-8"))
+        res2_data["posts"].append({
+            "platform": "youtube",
+            "status": "published",
+            "platform_post_id": "yt_keep_1",
+            "permalink": "https://youtube.com/shorts/keep1",
+        })
+        res2_path.write_text(json.dumps(res2_data, indent=2), encoding="utf-8")
+
         resolved2 = resolve_publish_uncertain(
             run_id2,
             is_published=False,
@@ -543,6 +554,16 @@ class TestPipelineOrchestrator(unittest.TestCase):
         self.assertEqual(resolved2["status"], "APPROVED")
         self.assertIsNone(resolved2["worker_pid"])
         self.assertEqual(resolved2["stages"]["posting"]["status"], "pending")
+
+        after_not_live = json.loads(res2_path.read_text(encoding="utf-8"))
+        by_plat = {p["platform"]: p for p in after_not_live["posts"]}
+        self.assertEqual(by_plat["instagram"]["status"], "failed")
+        self.assertIn("bob", by_plat["instagram"]["error"])
+        self.assertIn("not live", by_plat["instagram"]["error"].lower())
+        self.assertEqual(by_plat["instagram"]["resolved_by"], "bob")
+        self.assertTrue(by_plat["instagram"]["resolved_at"])
+        self.assertEqual(by_plat["youtube"]["status"], "published")
+        self.assertEqual(by_plat["youtube"]["platform_post_id"], "yt_keep_1")
         events2 = (self.base_dir / run_id2 / "events.jsonl").read_text(encoding="utf-8")
         self.assertIn('"publish_uncertain_resolved_not_live"', events2)
 

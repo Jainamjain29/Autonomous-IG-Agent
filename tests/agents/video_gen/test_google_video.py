@@ -720,6 +720,94 @@ class TestGoogleVideoProvider(unittest.TestCase):
             self.assertIsInstance(body4["input"], str)
             self.assertIn("Scene: TextOnly", body4["input"])
 
+    @mock.patch("agents.video_gen.providers.google_video.probe_video", return_value=(5.0, 1080, 1920))
+    @mock.patch("agents.video_gen.providers.google_video.requests.post")
+    @mock.patch("agents.video_gen.providers.google_video.requests.get")
+    def test_max_clips_limits_plan_scenes_and_per_scene_cap_blocks_third_attempt(self, mock_get, mock_post, mock_probe):
+        """A2: max_clips applies to plan scene count; repeat attempts bounded by dollar cap and max 2 per scene."""
+        encoded_vid = base64.b64encode(b"ok-mp4").decode("ascii")
+        mock_get.return_value = _make_response(
+            200,
+            json_data={"models": [{"name": "models/gemini-omni-1.2-flash"}]},
+        )
+        mock_post.return_value = _make_response(
+            200,
+            json_data={"steps": [{"type": "model_output", "content": [{"type": "video", "data": encoded_vid}]}]},
+        )
+
+        # 8-scene plan with 1 prior timeout on scene 1 MUST pass max_clips=8 on resume
+        self.assertAlmostEqual(
+            check_google_video_cost_cap(
+                [5] * 8,
+                max_clips=8,
+                cost_cap_usd=10.0,
+                cost_per_second_usd=0.07,
+                already_spent_usd=0.35,
+                already_used_clips=1,
+                total_plan_scenes=8,
+            ),
+            round(0.35 + 40 * 0.07, 4),
+        )
+        # 9-scene plan MUST be refused by max_clips=8
+        with self.assertRaises(ValueError) as ctx_plan:
+            check_google_video_cost_cap(
+                [5] * 9,
+                max_clips=8,
+                cost_cap_usd=100.0,
+                cost_per_second_usd=0.07,
+                total_plan_scenes=9,
+            )
+        self.assertIn("plan has 9 scenes", str(ctx_plan.exception))
+
+        # Scene with 1 prior timeout succeeds on attempt 2 even at max_clips=8 with 8 scenes remaining
+        spend_path = self.agent_dir / "spend.json"
+        spend_path.write_text(
+            json.dumps(
+                {
+                    "engine": "google_video",
+                    "spent_usd": 0.35,
+                    "requests": [
+                        {
+                            "scene_id": "s1",
+                            "duration_s": 5,
+                            "cost_usd": 0.35,
+                            "status": "timeout",
+                            "timestamp": "2026-12-23T10:00:00+00:00",
+                        }
+                    ],
+                    "updated_at": "2026-12-23T10:00:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(gv_module, "_resolve_gemini_api_key", return_value="fake-key"):
+            provider = GoogleVideoProvider(max_clips=8, cost_cap_usd=10.0, cost_per_second_usd=0.07)
+            provider.prepare(
+                run_ctx={
+                    "run_dir": str(self.run_dir),
+                    "planned_durations": [5] * 8,
+                    "total_plan_scenes": 8,
+                    "planned_scene_ids": [f"s{i}" for i in range(1, 9)],
+                },
+                character=self.character,
+            )
+            # Attempt 2 for s1 succeeds
+            provider.generate({"id": "s1", "visual_prompt": "Retry", "duration_hint_s": 5}, self.character, self.agent_dir / "s1.mp4")
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertEqual(provider.attempts_for_scene("s1"), 2)
+
+            # Attempt 3 for s1 is refused BEFORE HTTP POST even though cost cap has plenty of room
+            mock_post.reset_mock()
+            with self.assertRaises(ValueError) as ctx_3rd:
+                provider.generate({"id": "s1", "visual_prompt": "Third", "duration_hint_s": 5}, self.character, self.agent_dir / "s1_3.mp4")
+            self.assertIn("max 2 attempts per scene", str(ctx_3rd.exception))
+            mock_post.assert_not_called()
+
+            # Pre-flight check_cost_guard also refuses scene with 2 attempts
+            with self.assertRaises(ValueError) as ctx_pre:
+                provider.check_cost_guard([5], total_plan_scenes=8, planned_scene_ids=["s1"])
+            self.assertIn("max 2 attempts per scene", str(ctx_pre.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
