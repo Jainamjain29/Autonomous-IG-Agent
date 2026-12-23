@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from agents.video_gen.defaults import (
     DEFAULT_GOOGLE_VIDEO_MODEL,
     DEFAULT_GOOGLE_VIDEO_RESOLUTION,
     ENGINE_RETRIES,
+    GOOGLE_VIDEO_REQUEST_TIMEOUT_S,
     clamp_scene_duration_s,
 )
 from agents.video_gen.providers import google_video as gv_module
@@ -79,9 +81,11 @@ class TestGoogleVideoProvider(unittest.TestCase):
     def test_defaults_and_retry_budget(self):
         self.assertEqual(DEFAULT_GOOGLE_VIDEO_MODEL, "gemini-omni-1.2-flash")
         self.assertEqual(DEFAULT_GOOGLE_VIDEO_RESOLUTION, "720p")
-        self.assertAlmostEqual(DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD, 0.10)
+        self.assertAlmostEqual(DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD, 0.07)
         self.assertEqual(DEFAULT_GOOGLE_VIDEO_MAX_CLIPS, 8)
         self.assertAlmostEqual(DEFAULT_GOOGLE_VIDEO_COST_CAP_USD, 5.0)
+        self.assertEqual(GOOGLE_VIDEO_REQUEST_TIMEOUT_S, 600)
+        self.assertEqual(GoogleVideoProvider().request_timeout_s, 600.0)
         self.assertEqual(ENGINE_RETRIES["google_video"], 0)
 
     @mock.patch("agents.video_gen.providers.google_video.requests.get")
@@ -530,6 +534,191 @@ class TestGoogleVideoProvider(unittest.TestCase):
                 provider.generate({"id": 4, "visual_prompt": "D", "duration_hint_s": 5}, self.character, self.agent_dir / "4.mp4")
             self.assertEqual(mock_post.call_count, 1)
             self.assertNotIn(secret, str(ctx_to.exception))
+
+    @mock.patch("agents.video_gen.providers.google_video.probe_video", return_value=(5.0, 1080, 1920))
+    @mock.patch("agents.video_gen.providers.google_video.requests.post")
+    @mock.patch("agents.video_gen.providers.google_video.requests.get")
+    def test_post_interaction_uses_600s_timeout_by_default(self, mock_get, mock_post, mock_probe):
+        encoded = base64.b64encode(b"ok-mp4").decode("ascii")
+        mock_get.return_value = _make_response(
+            200,
+            json_data={"models": [{"name": "models/gemini-omni-1.2-flash"}]},
+        )
+        mock_post.return_value = _make_response(
+            200,
+            json_data={"steps": [{"type": "model_output", "content": [{"type": "video", "data": encoded}]}]},
+        )
+        with mock.patch.object(gv_module, "_resolve_gemini_api_key", return_value="fake-key"):
+            provider = GoogleVideoProvider()
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir)}, character=self.character)
+            provider.generate({"id": 1, "visual_prompt": "A", "duration_hint_s": 5}, self.character, self.agent_dir / "1.mp4")
+        self.assertEqual(mock_post.call_args[1]["timeout"], 600)
+
+    @mock.patch("agents.video_gen.providers.google_video.requests.post")
+    @mock.patch("agents.video_gen.providers.google_video.requests.get")
+    def test_timeout_and_connection_error_count_toward_spend_and_persist(self, mock_get, mock_post):
+        secret = "secret-billing-key"
+        mock_get.return_value = _make_response(
+            200,
+            json_data={"models": [{"name": "models/gemini-omni-1.2-flash"}]},
+        )
+        spend_path = self.agent_dir / "spend.json"
+        with mock.patch.object(gv_module, "_resolve_gemini_api_key", return_value=secret):
+            provider = GoogleVideoProvider(
+                cost_per_second_usd=0.07,
+                cost_cap_usd=0.80,
+                max_clips=5,
+                retry_backoff_s=0.0,
+            )
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir)}, character=self.character)
+
+            # Scene 1: 5s ($0.35) ReadTimeout -> NOT retried, counted & persisted
+            mock_post.side_effect = [requests.ReadTimeout(f"timeout {secret}")]
+            with self.assertRaises(TimeoutError):
+                provider.generate(
+                    {"id": "s1", "visual_prompt": "Timeout scene", "duration_hint_s": 5},
+                    self.character,
+                    self.agent_dir / "s1.mp4",
+                )
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertEqual(provider.accepted_or_attempted_requests, 1)
+            self.assertEqual(provider.accepted_requests, 0)
+            self.assertAlmostEqual(provider.spent_usd, 0.35)
+            self.assertAlmostEqual(provider.estimated_cost_usd, 0.35)
+            self.assertTrue(spend_path.is_file())
+            ledger1 = json.loads(spend_path.read_text(encoding="utf-8"))
+            self.assertEqual(ledger1["engine"], "google_video")
+            self.assertAlmostEqual(ledger1["spent_usd"], 0.35)
+            self.assertEqual(len(ledger1["requests"]), 1)
+            self.assertEqual(ledger1["requests"][0]["status"], "timeout")
+            self.assertNotIn(secret, json.dumps(ledger1))
+            self.assertIn("updated_at", ledger1)
+
+            # Scene 2: 5s ($0.35) ConnectionError -> NOT retried, counted & persisted (total $0.70)
+            mock_post.reset_mock()
+            mock_post.side_effect = [requests.ConnectionError(f"dropped {secret}")]
+            with self.assertRaises(RuntimeError):
+                provider.generate(
+                    {"id": "s2", "visual_prompt": "Dropped scene", "duration_hint_s": 5},
+                    self.character,
+                    self.agent_dir / "s2.mp4",
+                )
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertEqual(provider.accepted_or_attempted_requests, 2)
+            self.assertAlmostEqual(provider.spent_usd, 0.70)
+            ledger2 = json.loads(spend_path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(ledger2["spent_usd"], 0.70)
+            self.assertEqual(len(ledger2["requests"]), 2)
+            self.assertEqual(ledger2["requests"][1]["status"], "connection_error")
+            self.assertNotIn(secret, json.dumps(ledger2))
+
+            # Scene 3: 3s ($0.21) would push $0.70 + $0.21 = $0.91 > $0.80 cap -> refused BEFORE POST
+            mock_post.reset_mock()
+            with self.assertRaises(ValueError) as ctx_cap:
+                provider.generate(
+                    {"id": "s3", "visual_prompt": "Blocked", "duration_hint_s": 3},
+                    self.character,
+                    self.agent_dir / "s3.mp4",
+                )
+            self.assertIn("google_video_cost_cap_usd", str(ctx_cap.exception))
+            mock_post.assert_not_called()
+
+    @mock.patch("agents.video_gen.providers.google_video.requests.post")
+    @mock.patch("agents.video_gen.providers.google_video.requests.get")
+    def test_failed_after_accept_persists_status_without_double_counting(self, mock_get, mock_post):
+        mock_get.side_effect = [
+            _make_response(200, json_data={"models": [{"name": "models/gemini-omni-1.2-flash"}]}),
+            _make_response(200, json_data={"name": "files/BAD2", "state": "FAILED"}),
+        ]
+        mock_post.return_value = _make_response(
+            200,
+            json_data={
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "video", "uri": f"{GEMINI_API_BASE}/files/BAD2"}],
+                    }
+                ]
+            },
+        )
+        with mock.patch.object(gv_module, "_resolve_gemini_api_key", return_value="fake-key"):
+            provider = GoogleVideoProvider(cost_per_second_usd=0.07, poll_interval_s=0.01)
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir)}, character=self.character)
+            with self.assertRaises(RuntimeError):
+                provider.generate(
+                    {"id": 1, "visual_prompt": "Bad", "duration_hint_s": 5},
+                    self.character,
+                    self.agent_dir / "bad.mp4",
+                )
+        ledger = json.loads((self.agent_dir / "spend.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(ledger["requests"]), 1)
+        self.assertEqual(ledger["requests"][0]["status"], "failed_after_accept")
+        self.assertAlmostEqual(ledger["spent_usd"], 0.35)
+        self.assertEqual(provider.accepted_requests, 1)
+        self.assertEqual(provider.accepted_or_attempted_requests, 1)
+
+    @mock.patch("agents.video_gen.providers.google_video.probe_video", return_value=(5.0, 1080, 1920))
+    @mock.patch("agents.video_gen.providers.google_video.requests.post")
+    @mock.patch("agents.video_gen.providers.google_video.requests.get")
+    def test_character_image_input_schema(self, mock_get, mock_post, mock_probe):
+        encoded_vid = base64.b64encode(b"ok-mp4").decode("ascii")
+        mock_get.return_value = _make_response(
+            200,
+            json_data={"models": [{"name": "models/gemini-omni-1.2-flash"}]},
+        )
+        mock_post.return_value = _make_response(
+            200,
+            json_data={"steps": [{"type": "model_output", "content": [{"type": "video", "data": encoded_vid}]}]},
+        )
+
+        # Create PNG, JPEG, and unknown-ext reference image files
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-png"
+        png_path = self.run_dir / "char.png"
+        png_path.write_bytes(png_bytes)
+
+        jpg_bytes = b"\xff\xd8\xff\xe0fake-jpg"
+        jpg_path = self.run_dir / "char.jpg"
+        jpg_path.write_bytes(jpg_bytes)
+
+        raw_bytes = b"mystery-img"
+        raw_path = self.run_dir / "char.unknownext"
+        raw_path.write_bytes(raw_bytes)
+
+        with mock.patch.object(gv_module, "_resolve_gemini_api_key", return_value="fake-key"):
+            provider = GoogleVideoProvider()
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir)}, character=self.character)
+
+            # 1. character with image_path attribute (PNG)
+            char_attr = CharacterModel.build(description="Host")
+            setattr(char_attr, "image_path", str(png_path))
+            provider.generate({"id": 1, "visual_prompt": "Intro", "duration_hint_s": 5}, char_attr, self.agent_dir / "1.mp4")
+            body1 = mock_post.call_args[1]["json"]
+            self.assertIsInstance(body1["input"], list)
+            self.assertEqual(len(body1["input"]), 2)
+            self.assertEqual(body1["input"][0]["type"], "image")
+            self.assertEqual(body1["input"][0]["mime_type"], "image/png")
+            self.assertEqual(body1["input"][0]["data"], base64.b64encode(png_bytes).decode("ascii"))
+            self.assertEqual(body1["input"][1]["type"], "text")
+            self.assertIn("Scene: Intro", body1["input"][1]["text"])
+
+            # 2. character with reference_image (JPEG MIME inference)
+            char_jpg = CharacterModel.build(description="Host", reference_image=str(jpg_path))
+            provider.generate({"id": 2, "visual_prompt": "Mid", "duration_hint_s": 5}, char_jpg, self.agent_dir / "2.mp4")
+            body2 = mock_post.call_args[1]["json"]
+            self.assertEqual(body2["input"][0]["mime_type"], "image/jpeg")
+            self.assertEqual(body2["input"][0]["data"], base64.b64encode(jpg_bytes).decode("ascii"))
+
+            # 3. Unknown extension falls back to image/png
+            char_raw = CharacterModel.build(description="Host", reference_image=str(raw_path))
+            provider.generate({"id": 3, "visual_prompt": "Fallback", "duration_hint_s": 5}, char_raw, self.agent_dir / "3.mp4")
+            body3 = mock_post.call_args[1]["json"]
+            self.assertEqual(body3["input"][0]["mime_type"], "image/png")
+
+            # 4. No image -> plain string input (backwards compatible)
+            provider.generate({"id": 4, "visual_prompt": "TextOnly", "duration_hint_s": 5}, self.character, self.agent_dir / "4.mp4")
+            body4 = mock_post.call_args[1]["json"]
+            self.assertIsInstance(body4["input"], str)
+            self.assertIn("Scene: TextOnly", body4["input"])
 
 
 if __name__ == "__main__":

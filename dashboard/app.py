@@ -37,6 +37,7 @@ from dashboard.helpers import (
     launch_background_worker,
     load_ai_settings_page,
     load_json_file,
+    needs_publish_recovery,
     read_worker_log_tail,
     resolve_effective_video_engine,
     resolve_final_video_path,
@@ -46,6 +47,7 @@ from dashboard.helpers import (
     split_qc_checks,
     stage_badge,
     status_badge,
+    strip_trailing_hashtags,
     translate_error_message,
     update_run_spec,
 )
@@ -59,6 +61,11 @@ ENGINE_CHOICES = [ENGINE_DEFAULT_LABEL, "ai_code", "google_video", "placeholder"
 def _render_google_video_cost_warning(effective_engine: str, video_settings: Dict[str, Any]) -> None:
     """Display the maximum possible cost warning before starting a google_video / veo run."""
     est = estimate_google_video_max_cost(video_settings)
+    resolution = str(
+        video_settings.get("google_video_resolution")
+        or video_settings.get("resolution")
+        or "720p"
+    )
     if est["capped"]:
         summary = (
             f"Effective max estimate: **${est['effective_max_usd']:.2f}** "
@@ -73,7 +80,8 @@ def _render_google_video_cost_warning(effective_engine: str, video_settings: Dic
     st.warning(
         f"💰 **Paid Video Engine Active (`{effective_engine}`)** — "
         f"Maximum possible cost: {summary}\n\n"
-        f"Calculation: `{est['formula']}` (max clips: {est['max_clips']})."
+        f"Calculation: `{est['formula']}` (max clips: {est['max_clips']}). "
+        f"The **$0.07/s** rate applies to **720p** resolution (current setting: `{resolution}`)."
     )
 
 
@@ -116,8 +124,8 @@ def render_new_run_page() -> None:
     with col_voice:
         voice = st.text_input(
             "Voice",
-            value="en-US-AriaNeural",
-            placeholder="e.g. en-US-AriaNeural, en-IN-NeerjaNeural",
+            value="en-IN-PrabhatNeural",
+            placeholder="e.g. en-IN-PrabhatNeural, en-IN-NeerjaNeural",
             key="new_run_voice",
         )
 
@@ -162,16 +170,18 @@ def render_new_run_page() -> None:
             key="new_run_char_topic",
         )
         character_text = st.text_area(
-            "Character Description",
+            "Character Description (required)",
             height=120,
             placeholder="Describe your character's appearance, outfit, and style...",
             key="new_run_char_text",
         )
         character_upload = st.file_uploader(
-            "Character Reference Image (optional if description provided)",
+            "Character Reference Image (optional)",
             type=["png", "jpg", "jpeg", "webp"],
+            help="Optional. If provided, this image is sent to `google_video`.",
             key="new_run_char_image",
         )
+        st.caption("Reference image is optional — if provided, it is sent to `google_video`.")
     elif mode == "video":
         topic = st.text_input(
             "Topic / Video Description (optional)",
@@ -184,7 +194,33 @@ def render_new_run_page() -> None:
             key="new_run_video_file",
         )
 
-    if st.button("🚀 Start Run", type="primary", key="new_run_submit"):
+    launched_info = st.session_state.get("new_run_launched_info")
+    start_disabled = bool(launched_info) or bool(st.session_state.get("new_run_launched", False))
+
+    if launched_info:
+        st.success(
+            f"Run **`{launched_info['run_id']}`** created and started in the background "
+            f"(PID {launched_info['pid']}). Logs are streaming to "
+            f"`runs/{launched_info['run_id']}/worker.log`. "
+            "Switch to **Runs & Approval** to monitor progress."
+        )
+
+    btn_col1, btn_col2 = st.columns([2, 2])
+    with btn_col1:
+        start_clicked = st.button(
+            "🚀 Start Run",
+            type="primary",
+            disabled=start_disabled,
+            key="new_run_submit",
+        )
+    with btn_col2:
+        if start_disabled:
+            if st.button("➕ Create Another Run", key="new_run_reset"):
+                st.session_state.pop("new_run_launched_info", None)
+                st.session_state["new_run_launched"] = False
+                st.rerun()
+
+    if start_clicked and not start_disabled:
         errors: List[str] = []
         if not platforms:
             errors.append("Select at least one target platform.")
@@ -192,8 +228,8 @@ def render_new_run_page() -> None:
             errors.append("Topic is required for `generate` mode.")
         elif mode == "script" and not script_text.strip():
             errors.append("Script text is required for `script` mode.")
-        elif mode == "character" and not character_text.strip() and character_upload is None:
-            errors.append("Provide a character description or upload a character image for `character` mode.")
+        elif mode == "character" and not character_text.strip():
+            errors.append("Character description is required for `character` mode.")
         elif mode == "video" and video_upload is None:
             errors.append("Upload a video file for `video` mode.")
 
@@ -247,12 +283,13 @@ def render_new_run_page() -> None:
                 update_run_spec(run_id, spec, base_dir=runs_dir)
 
             pid = launch_background_worker("execute", run_id, base_dir=runs_dir)
-            st.success(
-                f"Run **`{run_id}`** created and started in the background (PID {pid}). "
-                f"Logs are streaming to `runs/{run_id}/worker.log`. "
-                "Switch to **Runs & Approval** to monitor progress."
-            )
+            launched_workers = dict(st.session_state.get("launched_worker_pids") or {})
+            launched_workers[run_id] = pid
+            st.session_state["launched_worker_pids"] = launched_workers
+            st.session_state["new_run_launched"] = True
+            st.session_state["new_run_launched_info"] = {"run_id": run_id, "pid": pid}
             st.session_state["selected_run_id"] = run_id
+            st.rerun()
         except Exception as exc:
             st.error(translate_error_message(str(exc)))
 
@@ -277,6 +314,11 @@ def render_runs_page() -> None:
         st.caption(f"Runs directory: `{runs_dir}` (timestamps shown in 12-hour IST)")
     with col_refresh:
         if st.button("🔄 Refresh", key="runs_refresh"):
+            launched_workers = dict(st.session_state.get("launched_worker_pids") or {})
+            for rid, lpid in list(launched_workers.items()):
+                if not is_pid_alive(lpid):
+                    launched_workers.pop(rid, None)
+            st.session_state["launched_worker_pids"] = launched_workers
             st.rerun()
 
     runs = list_runs(base_dir=runs_dir)
@@ -335,6 +377,9 @@ def render_runs_page() -> None:
     platforms: List[str] = list(spec_data.get("platforms") or ["instagram"])
     worker_pid = run_data.get("worker_pid")
     worker_alive = is_pid_alive(worker_pid)
+    launched_workers = st.session_state.get("launched_worker_pids")
+    just_launched = isinstance(launched_workers, dict) and selected_run_id in launched_workers
+    recovery_needed = needs_publish_recovery(run_data)
 
     st.markdown("---")
     st.subheader(f"Run `{selected_run_id}` — {status_badge(status)}")
@@ -358,6 +403,69 @@ def render_runs_page() -> None:
     run_error = run_data.get("error") or run_data.get("interrupted_reason")
     if run_error:
         st.error(translate_error_message(run_error))
+
+    if recovery_needed:
+        st.warning(
+            "⚠️ **Check Instagram first — this publish may already be live.** "
+            "Choose one of the recovery options below. "
+            "**Resume**, **Approve**, **Dry-run publish**, and **Publish** stay disabled until resolved."
+        )
+        rec_c1, rec_c2 = st.columns(2)
+        with rec_c1:
+            st.markdown("#### It is on Instagram")
+            rec_permalink = st.text_input(
+                "Instagram link / permalink (required)",
+                placeholder="https://www.instagram.com/reel/...",
+                key=f"recovery_permalink_{selected_run_id}",
+            )
+            if st.button("✅ It is on Instagram", key=f"recovery_live_btn_{selected_run_id}"):
+                if not rec_permalink.strip():
+                    st.error("Please enter the Instagram link/permalink before marking as published.")
+                else:
+                    try:
+                        from core.pipeline import resolve_publish_uncertain
+
+                        resolve_publish_uncertain(
+                            selected_run_id,
+                            is_published=True,
+                            permalink=rec_permalink.strip(),
+                            base_dir=runs_dir,
+                        )
+                        st.success("Marked as published on Instagram.")
+                        st.rerun()
+                    except ImportError:
+                        st.error("Publish recovery (`core.pipeline.resolve_publish_uncertain`) is not available yet.")
+                    except Exception as exc:
+                        st.error(translate_error_message(str(exc)))
+        with rec_c2:
+            st.markdown("#### It is not on Instagram")
+            not_live_confirmed = st.checkbox(
+                "I checked Instagram and confirm this post is NOT live",
+                key=f"recovery_not_live_chk_{selected_run_id}",
+            )
+            if (
+                st.button(
+                    "↩️ It is not on Instagram",
+                    disabled=not not_live_confirmed,
+                    key=f"recovery_not_live_btn_{selected_run_id}",
+                )
+                and not_live_confirmed
+            ):
+                try:
+                    from core.pipeline import resolve_publish_uncertain
+
+                    resolve_publish_uncertain(
+                        selected_run_id,
+                        is_published=False,
+                        confirmed_not_live=True,
+                        base_dir=runs_dir,
+                    )
+                    st.success("Run returned to APPROVED. You can review and retry publishing.")
+                    st.rerun()
+                except ImportError:
+                    st.error("Publish recovery (`core.pipeline.resolve_publish_uncertain`) is not available yet.")
+                except Exception as exc:
+                    st.error(translate_error_message(str(exc)))
 
     # Load plan, QC report, and posting result
     plan_data = load_json_file(run_dir / "content" / "plan.json")
@@ -384,7 +492,7 @@ def render_runs_page() -> None:
 
     caption_val = st.text_area(
         "Caption (Instagram / default)",
-        value=plan_fields["caption"],
+        value=strip_trailing_hashtags(plan_fields["caption"]),
         height=120,
         disabled=not is_editable,
         key=f"edit_caption_{selected_run_id}",
@@ -478,7 +586,7 @@ def render_runs_page() -> None:
     st.markdown("### Actions")
     act_c1, act_c2, act_c3 = st.columns(3)
 
-    approve_enabled = status == "PENDING_APPROVAL" and qc_passed
+    approve_enabled = status == "PENDING_APPROVAL" and qc_passed and not recovery_needed
     with act_c1:
         if st.button(
             "✅ Approve",
@@ -495,21 +603,42 @@ def render_runs_page() -> None:
         if status == "PENDING_APPROVAL" and not qc_passed:
             st.caption("Approve is disabled until QC passes.")
 
-    resume_enabled = status in {"FAILED", "INTERRUPTED", "CREATED"} and not worker_alive
+    resume_enabled = (
+        status in {"FAILED", "INTERRUPTED", "CREATED"}
+        and not worker_alive
+        and not just_launched
+        and not recovery_needed
+    )
     with act_c2:
-        if st.button(
-            "▶️ Resume",
-            disabled=not resume_enabled,
-            key=f"resume_btn_{selected_run_id}",
+        if (
+            st.button(
+                "▶️ Resume",
+                disabled=not resume_enabled,
+                key=f"resume_btn_{selected_run_id}",
+            )
+            and resume_enabled
         ):
             try:
                 pid = launch_background_worker("resume", selected_run_id, base_dir=runs_dir)
-                st.success(f"Resume worker launched (PID {pid}) — logging to `worker.log`.")
+                updated_launched = dict(st.session_state.get("launched_worker_pids") or {})
+                updated_launched[selected_run_id] = pid
+                st.session_state["launched_worker_pids"] = updated_launched
                 st.rerun()
             except Exception as exc:
                 st.error(translate_error_message(str(exc)))
+        if just_launched and status in {"FAILED", "INTERRUPTED", "CREATED"}:
+            launched_pid = launched_workers[selected_run_id]
+            st.info(
+                f"Resume worker launched (PID {launched_pid}) — logging to `worker.log`. "
+                "Click **Refresh** to check progress."
+            )
 
-    dry_run_enabled = status == "APPROVED" and not worker_alive
+    dry_run_enabled = (
+        status == "APPROVED"
+        and not worker_alive
+        and not just_launched
+        and not recovery_needed
+    )
     with act_c3:
         if st.button(
             "🧪 Dry-run publish",
@@ -527,7 +656,7 @@ def render_runs_page() -> None:
 
     # Reject with required reason
     st.markdown("#### Reject Run")
-    reject_disabled = status in {"COMPLETED", "PUBLISHING"}
+    reject_disabled = status in {"COMPLETED", "PUBLISHING"} or recovery_needed
     reject_reason = st.text_input(
         "Rejection reason (required)",
         placeholder="Explain why this run should not be published...",
@@ -552,9 +681,12 @@ def render_runs_page() -> None:
     confirm_state_key = f"publish_confirm_open_{selected_run_id}"
     confirm_check_key = f"publish_confirm_check_{selected_run_id}"
 
-    if status == "PUBLISHING" or (status == "APPROVED" and worker_alive):
+    if recovery_needed:
+        st.button("📤 Publish", disabled=True, key=f"publish_btn_disabled_{selected_run_id}")
+        st.caption("Publish is disabled until you resolve the recovery choice above.")
+    elif status == "PUBLISHING" or (status == "APPROVED" and (worker_alive or just_launched)):
         st.warning(
-            "⚠️ **Publishing in progress or stuck — check Instagram first before taking any action** "
+            "⚠️ **Publishing in progress — check Instagram first before taking any action** "
             "to avoid posting a duplicate video. The Publish button is disabled while active."
         )
         st.button("📤 Publish", disabled=True, key=f"publish_btn_disabled_{selected_run_id}")

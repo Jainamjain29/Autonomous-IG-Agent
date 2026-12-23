@@ -266,10 +266,11 @@ class Migration0002Tests(unittest.TestCase):
 
 
 class CollectorTaggingResilienceTests(unittest.TestCase):
+    @mock.patch("insight.recommend.call_gemini_wording", return_value=None)
     @mock.patch("insight.collect.db.get_setting")
     @mock.patch("insight.http_client.requests.get")
     @mock.patch("insight.tagging.classify_caption")
-    def test_collector_continues_if_tagging_fails(self, mock_classify, mock_get, mock_db_setting):
+    def test_collector_continues_if_tagging_fails(self, mock_classify, mock_get, mock_db_setting, _mock_gemini):
         """If AI tagging raises an exception, collection finishes successfully without failing."""
         mock_classify.side_effect = RuntimeError("Gemini API connection error")
         mock_db_setting.side_effect = lambda k: {

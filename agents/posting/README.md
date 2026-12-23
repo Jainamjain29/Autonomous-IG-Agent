@@ -30,9 +30,10 @@ The Posting Agent takes an approved video and publishes it across target social 
 
 #### Allowed Status Values (Written to result.json)
 - `published`: Post was successfully published to the platform.
-- `failed`: Publish attempt failed for this platform.
+- `failed`: Publish attempt failed for this platform (definite failure before or at publish).
 - `skipped`: Platform was skipped (e.g. not configured, such as missing credentials).
 - `dry_run`: Dry run validation succeeded; no network call or publishing performed.
+- `unknown`: Publish outcome is uncertain (e.g. timeout, connection drop, 5xx, or missing id during `media_publish`). Automatic re-publish is refused with `PUBLISH_UNCERTAIN: Check Instagram first` until verified manually.
 
 *Read compatibility*: When reading an existing `posting/result.json`, legacy status `ok` is treated as `published` (skipped as already published, never double-posted) and normalized to `published` in any updated output.
 

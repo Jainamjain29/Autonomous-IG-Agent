@@ -35,7 +35,7 @@ agents:
     video_engine: ai_code
     google_video_model: gemini-omni-1.2-flash
     google_video_resolution: 720p
-    google_video_cost_per_second_usd: 0.10
+    google_video_cost_per_second_usd: 0.07
     google_video_max_clips: 8
     google_video_cost_cap_usd: 5.0
     backup:

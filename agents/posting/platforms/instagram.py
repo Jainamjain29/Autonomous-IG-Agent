@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+import requests
+
 import database as db
 import ig_service
 from ig_service import IGPublishError
@@ -11,6 +13,24 @@ import tunnel
 from tunnel import TunnelError
 from agents.posting.lock import map_ngrok_error
 from core.platforms.base import PublishAdapter, PublishRecord
+
+
+_UNCERTAIN_PUBLISH_PREFIX = "Instagram media_publish outcome uncertain — check Instagram first"
+
+
+def _is_uncertain_publish_error(err: IGPublishError) -> bool:
+    """Return True when an IGPublishError leaves media_publish outcome uncertain."""
+    if err.step != "publish":
+        return False
+    msg_lower = str(err).lower()
+    return (
+        bool(err.transient)
+        or err.status_code is None
+        or err.status_code >= 500
+        or "no id" in msg_lower
+        or "timeout" in msg_lower
+        or "connection" in msg_lower
+    )
 
 
 class InstagramAdapter(PublishAdapter):
@@ -91,7 +111,21 @@ class InstagramAdapter(PublishAdapter):
             video_url = f"{public_url}/{tunnel.url_name(video_path)}"
             tunnel.check_public_url(video_url)
 
-            media_id = ig_service.publish_reel(video_url=video_url, caption=text, publish=True)
+            try:
+                media_id = ig_service.publish_reel(video_url=video_url, caption=text, publish=True)
+            except (requests.Timeout, requests.ConnectionError) as e:
+                step = getattr(e, "step", None)
+                if step in ("container", "upload", "poll", "setup"):
+                    return PublishRecord(
+                        platform="instagram",
+                        status="failed",
+                        error=f"Instagram publish failed [{step}]: {e}",
+                    )
+                return PublishRecord(
+                    platform="instagram",
+                    status="unknown",
+                    error=f"{_UNCERTAIN_PUBLISH_PREFIX}: {e}",
+                )
 
             # Fetch permalink
             host, version, base_url = ig_service.get_config()
@@ -118,6 +152,12 @@ class InstagramAdapter(PublishAdapter):
             )
 
         except IGPublishError as e:
+            if _is_uncertain_publish_error(e):
+                return PublishRecord(
+                    platform="instagram",
+                    status="unknown",
+                    error=f"{_UNCERTAIN_PUBLISH_PREFIX}: {e}",
+                )
             step_str = f" [{e.step}]" if e.step else ""
             err_msg = f"Instagram publish failed{step_str}: {e}"
             return PublishRecord(platform="instagram", status="failed", error=err_msg)

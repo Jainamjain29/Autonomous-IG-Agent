@@ -438,10 +438,10 @@ with tab_agents:
                         key="video_gen_google_video_cost_cap_usd",
                     )
                     google_video_cost_per_sec_input = st.number_input(
-                        f"Google Video Cost per Second USD [{vs_sources.get('google_video_cost_per_second_usd', 'default')}]",
+                        f"Google Video Cost per Second USD (720p) [{vs_sources.get('google_video_cost_per_second_usd', 'default')}]",
                         min_value=0.0,
                         step=0.01,
-                        value=float(vs.get("google_video_cost_per_second_usd", 0.10)),
+                        value=float(vs.get("google_video_cost_per_second_usd", 0.07)),
                         key="video_gen_google_video_cost_per_second_usd",
                     )
 

@@ -200,6 +200,9 @@ class RecommendationEngineTests(unittest.TestCase):
         self.engine = make_engine(sqlite_url(self.db_path))
         upgrade_db(self.engine)
         self.now = datetime(2026, 10, 4, 12, 0, 0, tzinfo=UTC)
+        _patcher = mock.patch("insight.recommend.call_gemini_wording", return_value=None)
+        _patcher.start()
+        self.addCleanup(_patcher.stop)
 
     def tearDown(self):
         self.engine.dispose()

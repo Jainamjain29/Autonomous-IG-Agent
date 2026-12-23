@@ -15,6 +15,8 @@ if repo_root in sys.path:
     sys.path.remove(repo_root)
 sys.path.insert(0, repo_root)
 
+import requests
+
 import ig_service
 import tunnel
 from agents.posting.agent import PostingAgent
@@ -714,7 +716,166 @@ class TestPostingAgentSuite(unittest.TestCase):
         self.assertEqual(data["posts"][0]["status"], "published")
         self.assertEqual(data["posts"][0]["platform_post_id"], "legacy_post_1")
 
+    # -------------------------------------------------------------
+    # 25. Uncertain media_publish outcomes -> status="unknown"
+    # -------------------------------------------------------------
+    def _run_ig_adapter_with_publish_error(self, side_effect):
+        fake_httpd = mock.Mock()
+        fake_httpd.server_address = ("127.0.0.1", 8080)
+        with (
+            mock.patch("agents.posting.platforms.instagram.db.get_setting") as mock_db,
+            mock.patch("agents.posting.platforms.instagram.tunnel.stop") as mock_stop,
+            mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.open_tunnel", return_value="https://tunnel.ngrok-free.app"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.start_file_server", return_value=fake_httpd),
+            mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", side_effect=side_effect),
+        ):
+            mock_db.side_effect = lambda k: {
+                "META_ACCESS_TOKEN": "IGAA_test_token_123",
+                "IG_USER_ID": "17841440000",
+            }.get(k)
+            adapter = InstagramAdapter()
+            rec = adapter.publish(str(self.video_path), "Test caption #ai")
+            mock_stop.assert_called_once_with(fake_httpd)
+            return rec
 
+    def test_media_publish_timeout_returns_unknown(self):
+        err = ig_service.IGPublishError(
+            "POST /17841440000/media_publish failed: Read timed out",
+            status_code=None,
+            transient=True,
+            step="publish",
+        )
+        rec = self._run_ig_adapter_with_publish_error(err)
+        self.assertEqual(rec.status, "unknown")
+        self.assertIn("check Instagram first", rec.error)
+        self.assertIn("media_publish", rec.error)
+
+    def test_media_publish_direct_timeout_returns_unknown(self):
+        rec = self._run_ig_adapter_with_publish_error(requests.Timeout("Read timed out"))
+        self.assertEqual(rec.status, "unknown")
+        self.assertIn("check Instagram first", rec.error)
+
+    def test_media_publish_http_5xx_returns_unknown(self):
+        for code in (500, 502, 503):
+            with self.subTest(status_code=code):
+                err = ig_service.IGPublishError(
+                    f"POST /17841440000/media_publish -> HTTP {code}: upstream error",
+                    status_code=code,
+                    transient=True,
+                    step="publish",
+                )
+                rec = self._run_ig_adapter_with_publish_error(err)
+                self.assertEqual(rec.status, "unknown")
+                self.assertIn("check Instagram first", rec.error)
+
+    def test_media_publish_connection_drop_returns_unknown(self):
+        rec = self._run_ig_adapter_with_publish_error(requests.ConnectionError("Connection reset by peer"))
+        self.assertEqual(rec.status, "unknown")
+        self.assertIn("check Instagram first", rec.error)
+
+    def test_media_publish_returned_no_id_returns_unknown(self):
+        err = ig_service.IGPublishError(
+            "media_publish returned no id",
+            status_code=200,
+            transient=False,
+            step="publish",
+        )
+        rec = self._run_ig_adapter_with_publish_error(err)
+        self.assertEqual(rec.status, "unknown")
+        self.assertIn("check Instagram first", rec.error)
+
+    def test_pre_publish_failures_stay_failed(self):
+        for step in ("container", "poll", "upload", "setup"):
+            with self.subTest(step=step):
+                err = ig_service.IGPublishError(
+                    f"Transient error during {step}",
+                    status_code=503,
+                    transient=True,
+                    step=step,
+                )
+                rec = self._run_ig_adapter_with_publish_error(err)
+                self.assertEqual(rec.status, "failed")
+                self.assertIn(f"[{step}]", rec.error)
+
+        conn_err = requests.ConnectionError("Connection dropped during container create")
+        conn_err.step = "container"
+        rec = self._run_ig_adapter_with_publish_error(conn_err)
+        self.assertEqual(rec.status, "failed")
+        self.assertIn("[container]", rec.error)
+
+    def test_media_publish_definite_4xx_stays_failed(self):
+        err = ig_service.IGPublishError(
+            "POST /17841440000/media_publish -> HTTP 400: Invalid parameter",
+            status_code=400,
+            transient=False,
+            step="publish",
+        )
+        rec = self._run_ig_adapter_with_publish_error(err)
+        self.assertEqual(rec.status, "failed")
+        self.assertIn("Instagram publish failed [publish]", rec.error)
+
+    def test_agent_writes_unknown_and_fails_with_publish_uncertain(self):
+        fake_ig = FakeAdapter(
+            "instagram",
+            status="unknown",
+            error="Instagram media_publish outcome uncertain — check Instagram first: timeout",
+        )
+        agent = PostingAgent(adapters={"instagram": fake_ig}, lock_path=self.lock_file)
+        res = agent.run(self._make_task())
+
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.error, "PUBLISH_UNCERTAIN: Check Instagram first before retrying.")
+        result_file = self.run_dir / "posting" / "result.json"
+        self.assertEqual(res.outputs["result"], str(result_file))
+        data = json.loads(result_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["posts"][0]["status"], "unknown")
+
+    def test_existing_result_unknown_refuses_automatic_republish(self):
+        posting_dir = self.run_dir / "posting"
+        posting_dir.mkdir(parents=True, exist_ok=True)
+        result_file = posting_dir / "result.json"
+        result_file.write_text(
+            json.dumps({
+                "posts": [
+                    {
+                        "platform": "instagram",
+                        "status": "unknown",
+                        "platform_post_id": None,
+                        "permalink": None,
+                        "error": "Instagram media_publish outcome uncertain — check Instagram first: timed out",
+                    }
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        fake_ig = FakeAdapter("instagram", status="published")
+        agent = PostingAgent(adapters={"instagram": fake_ig}, lock_path=self.lock_file)
+        res = agent.run(self._make_task())
+
+        self.assertEqual(res.status, "failed")
+        self.assertIn("PUBLISH_UNCERTAIN", res.error)
+        self.assertIn("Check Instagram first", res.error)
+        self.assertEqual(fake_ig.call_count, 0)
+        # Ensure existing result.json was preserved with status="unknown"
+        data = json.loads(result_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["posts"][0]["status"], "unknown")
+
+    def test_agent_unknown_takes_precedence_over_failed(self):
+        fake_ig = FakeAdapter("instagram", status="unknown", error="uncertain")
+        fake_yt = FakeAdapter("youtube", status="failed", error="quota exceeded")
+        spec = RunSpec(platforms=["instagram", "youtube"])
+        agent = PostingAgent(adapters={"instagram": fake_ig, "youtube": fake_yt}, lock_path=self.lock_file)
+        res = agent.run(self._make_task(spec))
+
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.error, "PUBLISH_UNCERTAIN: Check Instagram first before retrying.")
+        result_file = self.run_dir / "posting" / "result.json"
+        by_plat = {p["platform"]: p for p in json.loads(result_file.read_text(encoding="utf-8"))["posts"]}
+        self.assertEqual(by_plat["instagram"]["status"], "unknown")
+        self.assertEqual(by_plat["youtube"]["status"], "failed")
 
 
 if __name__ == "__main__":

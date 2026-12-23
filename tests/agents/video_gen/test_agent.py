@@ -177,11 +177,13 @@ class TestVideoGenAgent(unittest.TestCase):
             dur_s = 5 if scene["id"] == 1 else 3
             make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
             provider.accepted_requests += 1
+            provider.accepted_or_attempted_requests += 1
             provider.clips_generated += 1
-            provider.estimated_cost_usd = round(
-                provider.estimated_cost_usd + dur_s * provider.cost_per_second_usd,
+            provider.spent_usd = round(
+                provider.spent_usd + dur_s * provider.cost_per_second_usd,
                 4,
             )
+            provider.estimated_cost_usd = provider.spent_usd
             return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "google_video")
 
         with mock.patch("agents.video_gen.agent._load_video_settings", return_value=fake_settings), \
@@ -201,6 +203,7 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertEqual(clips_data["google_video_resolution"], "720p")
         # (5s + 3s) * $0.10/s = $0.80
         self.assertAlmostEqual(clips_data["estimated_cost_usd"], 0.80)
+        self.assertAlmostEqual(clips_data["spent_usd"], 0.80)
 
         # Over-cap run refuses BEFORE prepare() or generate() is ever called
         task_blocked = self._setup_run(
@@ -428,6 +431,156 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertEqual(clip.width, 720)
         self.assertEqual(clip.height, 1280)
         self.assertAlmostEqual(clip.duration_s, 3.0, delta=0.5)
+
+    def test_google_video_resume_loads_spend_json_and_enforces_cap(self):
+        """Resume loads existing video_gen/spend.json, refuses over-cap, and accumulates spend into clips.json."""
+        import base64
+
+        scenes = [
+            {"id": 1, "visual_prompt": "Scene 1", "duration_hint_s": 5.0},
+            {"id": 2, "visual_prompt": "Scene 2", "duration_hint_s": 5.0},
+        ]
+
+        # 1. Under cap: clip 1 already exists + $0.35 already spent in spend.json -> generates clip 2 ($0.35) -> total $0.70
+        task_ok = self._setup_run(
+            scenes=scenes,
+            provider=None,
+            video_engine="google_video",
+            extra_video={"google_video_cost_cap_usd": 0.80, "google_video_cost_per_second_usd": 0.07},
+        )
+        run_dir = Path(task_ok.run_dir)
+        clips_dir = run_dir / "video_gen" / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        make_tiny_mp4(clips_dir / "scene_1.mp4", w=1080, h=1920, seconds=2.0)
+        spend_path = run_dir / "video_gen" / "spend.json"
+        spend_path.write_text(
+            json.dumps(
+                {
+                    "engine": "google_video",
+                    "spent_usd": 0.35,
+                    "requests": [
+                        {
+                            "scene_id": 1,
+                            "duration_s": 5,
+                            "cost_usd": 0.35,
+                            "status": "accepted",
+                            "timestamp": "2026-12-23T10:00:00+00:00",
+                        }
+                    ],
+                    "updated_at": "2026-12-23T10:00:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        encoded = base64.b64encode(b"fake-video").decode("ascii")
+        mock_get_resp = mock.MagicMock(status_code=200)
+        mock_get_resp.json.return_value = {"models": [{"name": "models/gemini-omni-1.2-flash"}]}
+        mock_post_resp = mock.MagicMock(status_code=200)
+        mock_post_resp.json.return_value = {
+            "steps": [{"type": "model_output", "content": [{"type": "video", "data": encoded}]}]
+        }
+
+        def fake_probe(path):
+            return (2.0, 1080, 1920)
+
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.providers.google_video._resolve_gemini_api_key", return_value="fake-key"), \
+             mock.patch("agents.video_gen.providers.google_video.requests.get", return_value=mock_get_resp), \
+             mock.patch("agents.video_gen.providers.google_video.requests.post", return_value=mock_post_resp) as mock_post, \
+             mock.patch("agents.video_gen.providers.google_video.probe_video", side_effect=fake_probe), \
+             mock.patch("agents.video_gen.agent.probe_video", side_effect=fake_probe):
+            res_ok = VideoGenAgent().run(task_ok)
+
+        self.assertEqual(res_ok.status, "ok")
+        self.assertEqual(mock_post.call_count, 1)
+        clips_data = json.loads(Path(res_ok.outputs["clips"]).read_text(encoding="utf-8"))
+        self.assertAlmostEqual(clips_data["estimated_cost_usd"], 0.70)
+        self.assertAlmostEqual(clips_data["spent_usd"], 0.70)
+        updated_ledger = json.loads(spend_path.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(updated_ledger["spent_usd"], 0.70)
+        self.assertEqual(len(updated_ledger["requests"]), 2)
+
+        # 2. Over cap on resume: already spent $0.55 + next clip $0.35 = $0.90 > $0.80 cap -> refused BEFORE prepare/HTTP
+        task_over = self._setup_run(
+            scenes=scenes,
+            provider=None,
+            video_engine="google_video",
+            extra_video={"google_video_cost_cap_usd": 0.80, "google_video_cost_per_second_usd": 0.07},
+        )
+        run_dir_over = Path(task_over.run_dir)
+        clips_dir_over = run_dir_over / "video_gen" / "clips"
+        clips_dir_over.mkdir(parents=True, exist_ok=True)
+        make_tiny_mp4(clips_dir_over / "scene_1.mp4", w=1080, h=1920, seconds=2.0)
+        (run_dir_over / "video_gen" / "spend.json").write_text(
+            json.dumps(
+                {
+                    "engine": "google_video",
+                    "spent_usd": 0.55,
+                    "requests": [
+                        {
+                            "scene_id": 1,
+                            "duration_s": 5,
+                            "cost_usd": 0.55,
+                            "status": "timeout",
+                            "timestamp": "2026-12-23T10:00:00+00:00",
+                        }
+                    ],
+                    "updated_at": "2026-12-23T10:00:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.providers.google_video.requests.get") as mock_get_over, \
+             mock.patch("agents.video_gen.providers.google_video.requests.post") as mock_post_over:
+            res_over = VideoGenAgent().run(task_over)
+
+        self.assertEqual(res_over.status, "failed")
+        self.assertIn("cost guard", res_over.error.lower())
+        mock_get_over.assert_not_called()
+        mock_post_over.assert_not_called()
+
+    def test_google_video_passes_resolved_character_image_to_provider(self):
+        """Agent resolves relative character_image against run_dir and google_video sends multimodal input."""
+        import base64
+
+        scenes = [{"id": 1, "visual_prompt": "Smiling host", "duration_hint_s": 5.0}]
+        task = self._setup_run(
+            scenes=scenes,
+            provider=None,
+            video_engine="google_video",
+        )
+        img_bytes = b"\x89PNG\r\n\x1a\nagent-char"
+        img_file = Path(task.run_dir) / "uploads" / "host.png"
+        img_file.parent.mkdir(parents=True, exist_ok=True)
+        img_file.write_bytes(img_bytes)
+        task.spec.character_image = "uploads/host.png"
+
+        encoded_vid = base64.b64encode(b"fake-video").decode("ascii")
+        mock_get_resp = mock.MagicMock(status_code=200)
+        mock_get_resp.json.return_value = {"models": [{"name": "models/gemini-omni-1.2-flash"}]}
+        mock_post_resp = mock.MagicMock(status_code=200)
+        mock_post_resp.json.return_value = {
+            "steps": [{"type": "model_output", "content": [{"type": "video", "data": encoded_vid}]}]
+        }
+
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.providers.google_video._resolve_gemini_api_key", return_value="fake-key"), \
+             mock.patch("agents.video_gen.providers.google_video.requests.get", return_value=mock_get_resp), \
+             mock.patch("agents.video_gen.providers.google_video.requests.post", return_value=mock_post_resp) as mock_post, \
+             mock.patch("agents.video_gen.providers.google_video.probe_video", return_value=(2.0, 1080, 1920)), \
+             mock.patch("agents.video_gen.agent.probe_video", return_value=(2.0, 1080, 1920)):
+            res = VideoGenAgent().run(task)
+
+        self.assertEqual(res.status, "ok")
+        body = mock_post.call_args[1]["json"]
+        self.assertIsInstance(body["input"], list)
+        self.assertEqual(body["input"][0]["type"], "image")
+        self.assertEqual(body["input"][0]["mime_type"], "image/png")
+        self.assertEqual(body["input"][0]["data"], base64.b64encode(img_bytes).decode("ascii"))
+        self.assertEqual(body["input"][1]["type"], "text")
+        self.assertIn("Scene: Smiling host", body["input"][1]["text"])
 
 
 if __name__ == "__main__":

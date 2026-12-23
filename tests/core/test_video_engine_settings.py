@@ -63,7 +63,7 @@ class TestVideoEngineSettings(unittest.TestCase):
         self.assertEqual(DEFAULT_GOOGLE_VIDEO_MODEL, "gemini-omni-1.2-flash")
         self.assertEqual(DEFAULT_GOOGLE_VIDEO_RESOLUTION, "720p")
         self.assertEqual(VALID_GOOGLE_VIDEO_RESOLUTIONS, {"360p", "720p", "1080p", "4k"})
-        self.assertAlmostEqual(DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD, 0.10)
+        self.assertAlmostEqual(DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD, 0.07)
         self.assertEqual(DEFAULT_GOOGLE_VIDEO_MAX_CLIPS, 8)
         self.assertAlmostEqual(DEFAULT_GOOGLE_VIDEO_COST_CAP_USD, 5.0)
         for field in (
@@ -84,7 +84,7 @@ class TestVideoEngineSettings(unittest.TestCase):
         self.assertEqual(vs["video_engine"], "ai_code")
         self.assertEqual(vs["google_video_model"], "gemini-omni-1.2-flash")
         self.assertEqual(vs["google_video_resolution"], "720p")
-        self.assertAlmostEqual(vs["google_video_cost_per_second_usd"], 0.10)
+        self.assertAlmostEqual(vs["google_video_cost_per_second_usd"], 0.07)
         self.assertEqual(vs["google_video_max_clips"], 8)
         self.assertAlmostEqual(vs["google_video_cost_cap_usd"], 5.0)
         for field in (

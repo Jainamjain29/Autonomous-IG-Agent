@@ -192,10 +192,12 @@ class VideoGenAgent(BaseAgent):
         ]
         scenes_to_generate = len(planned_durations)
 
-        # Apply Google Video settings and enforce cost guard BEFORE prepare() / any HTTP call
+        # Apply Google Video settings, load persistent spend, and enforce cost guard BEFORE prepare() / any HTTP call
         if engine.name == "google_video":
             if hasattr(engine, "apply_settings"):
                 engine.apply_settings(effective_google_video_settings, override_explicit=True)
+            if hasattr(engine, "load_spend"):
+                engine.load_spend(agent_dir / "spend.json")
             try:
                 if hasattr(engine, "check_cost_guard"):
                     engine.check_cost_guard(planned_durations)
@@ -216,6 +218,14 @@ class VideoGenAgent(BaseAgent):
             or spec_yaml.get("character_image")
             or (spec_yaml.get("character", {}).get("image") if isinstance(spec_yaml.get("character"), dict) else None)
         )
+        if char_img:
+            raw_char_path = Path(str(char_img).strip())
+            if raw_char_path.is_file():
+                char_img = str(raw_char_path.resolve())
+            else:
+                run_relative = Path(task.run_dir) / raw_char_path
+                if run_relative.is_file():
+                    char_img = str(run_relative.resolve())
         character = CharacterModel.build(description=char_desc, reference_image=char_img)
 
         # 3. Prepare engine for run
@@ -335,10 +345,17 @@ class VideoGenAgent(BaseAgent):
                 sum(planned_durations) * effective_google_video_settings["google_video_cost_per_second_usd"],
                 4,
             )
-            clips_data["estimated_cost_usd"] = round(
-                float(getattr(engine, "estimated_cost_usd", default_cost)),
+            spent_val = round(
+                max(
+                    float(getattr(engine, "spent_usd", 0.0)),
+                    float(getattr(engine, "estimated_cost_usd", 0.0)),
+                ),
                 4,
             )
+            if spent_val == 0.0 and getattr(engine, "accepted_or_attempted_requests", 0) == 0 and getattr(engine, "accepted_requests", 0) == 0:
+                spent_val = default_cost if not hasattr(engine, "spent_usd") else 0.0
+            clips_data["estimated_cost_usd"] = spent_val
+            clips_data["spent_usd"] = spent_val
             resolved_model = (
                 getattr(engine, "resolved_model", None)
                 or effective_google_video_settings.get("google_video_model")

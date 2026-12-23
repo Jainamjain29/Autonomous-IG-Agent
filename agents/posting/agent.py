@@ -15,6 +15,9 @@ from core.platforms.base import PublishAdapter, PublishRecord
 from core.runfolder import append_event
 
 
+CANONICAL_STATUSES = ("published", "failed", "skipped", "dry_run", "unknown")
+
+
 class PostingAgent(BaseAgent):
     """Dispatches approved videos to social media platforms via publish adapters."""
 
@@ -174,9 +177,11 @@ class PostingAgent(BaseAgent):
                 existing_posts_by_platform = {}
 
         # Idempotency rule: platforms already marked "published" (or legacy "ok") are skipped.
+        # Platforms marked "unknown" refuse automatic re-publish until checked manually.
         # dry_run is NEVER treated as published.
         platforms_to_run: List[str] = []
         posts_out: List[Dict[str, Any]] = []
+        uncertain_existing: List[Dict[str, Any]] = []
 
         for p_name in selected_platforms:
             prev_entry = existing_posts_by_platform.get(p_name)
@@ -190,8 +195,31 @@ class PostingAgent(BaseAgent):
                     "posting_platform_skipped_idempotent",
                     {"platform": p_name, "post_id": prev_entry.get("platform_post_id")},
                 )
+            elif prev_entry and prev_entry.get("status") == "unknown":
+                uncertain_existing.append(prev_entry)
             else:
                 platforms_to_run.append(p_name)
+
+        if uncertain_existing:
+            plat_names = ", ".join(p.get("platform", "unknown") for p in uncertain_existing)
+            msg = (
+                f"PUBLISH_UNCERTAIN: Check Instagram first before retrying "
+                f"(previous publish outcome uncertain for: {plat_names})."
+            )
+            append_event(
+                run_dir,
+                "posting_gate_failed",
+                {
+                    "gate": "uncertain_previous_publish",
+                    "platforms": [p.get("platform") for p in uncertain_existing],
+                },
+            )
+            return AgentResult(
+                status="failed",
+                outputs={"result": str(result_path)},
+                error=msg,
+                summary=f"PUBLISH_UNCERTAIN: Check Instagram first ({plat_names})",
+            )
 
         # If all platforms already published, write result and return ok
         if not platforms_to_run:
@@ -258,12 +286,19 @@ class PostingAgent(BaseAgent):
                         )
 
                 normalized_status = "published" if record.status == "ok" else record.status
+                post_error = record.error
+                if normalized_status not in CANONICAL_STATUSES:
+                    post_error = (
+                        f"Unexpected adapter status {record.status!r}"
+                        + (f": {record.error}" if record.error else "")
+                    )
+                    normalized_status = "failed"
                 post_entry = {
                     "platform": record.platform,
                     "status": normalized_status,
                     "platform_post_id": record.platform_post_id,
                     "permalink": record.permalink,
-                    "error": record.error,
+                    "error": post_error,
                 }
                 posts_out.append(post_entry)
 
@@ -275,7 +310,7 @@ class PostingAgent(BaseAgent):
                         "status": normalized_status,
                         "platform_post_id": record.platform_post_id,
                         "permalink": record.permalink,
-                        "error": record.error,
+                        "error": post_error,
                     },
                 )
 
@@ -291,8 +326,18 @@ class PostingAgent(BaseAgent):
         # ---------------------------------------------------------
         # 8. Evaluate overall stage status
         # ---------------------------------------------------------
-        # Stage fails if any platform failed.
+        # Stage fails if any platform is "unknown" (uncertain outcome) or "failed".
         # "skipped" (e.g. not configured) does NOT fail the stage.
+        unknown_platforms = [p for p in posts_out if p["status"] == "unknown"]
+        if unknown_platforms:
+            unknown_names = ", ".join(p["platform"] for p in unknown_platforms)
+            return AgentResult(
+                status="failed",
+                outputs={"result": str(result_path)},
+                error="PUBLISH_UNCERTAIN: Check Instagram first before retrying.",
+                summary=f"Posting outcome uncertain on: {unknown_names} — check Instagram first",
+            )
+
         failed_platforms = [p for p in posts_out if p["status"] == "failed"]
         if failed_platforms:
             err_details = "; ".join(f"{p['platform']}: {p['error']}" for p in failed_platforms)

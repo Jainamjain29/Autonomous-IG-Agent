@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import yaml
 
 from core.contracts import AgentTask, RunSpec
-from core.runfolder import append_event, get_run_dir, load_run, save_run, update_stage_status
+from core.runfolder import append_event, get_run_dir, is_pid_alive, load_run, save_run, update_stage_status
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -34,6 +34,7 @@ STATUS_LABELS: Dict[str, str] = {
     "PENDING_APPROVAL": "🟠 PENDING_APPROVAL",
     "APPROVED": "🟢 APPROVED",
     "PUBLISHING": "🟣 PUBLISHING",
+    "PUBLISH_UNCERTAIN": "⚠️ PUBLISH_UNCERTAIN",
     "COMPLETED": "✅ COMPLETED",
     "REJECTED": "⛔ REJECTED",
     "FAILED": "🔴 FAILED",
@@ -90,6 +91,22 @@ def stage_badge(stage_status: Optional[str]) -> str:
     """Return a compact badge icon for a stage status."""
     key = (stage_status or "pending").lower()
     return STAGE_BADGES.get(key, "⚪")
+
+
+def needs_publish_recovery(run_data: Dict[str, Any]) -> bool:
+    """Return True if a run requires manual Instagram verification before proceeding.
+
+    Matches `status == "PUBLISH_UNCERTAIN"` or `status == "PUBLISHING"` with a
+    missing or dead worker PID.
+    """
+    status = str((run_data or {}).get("status") or "").upper()
+    if status == "PUBLISH_UNCERTAIN":
+        return True
+    if status == "PUBLISHING":
+        worker_pid = run_data.get("worker_pid")
+        if worker_pid is None or not is_pid_alive(worker_pid):
+            return True
+    return False
 
 
 def sanitize_extension(
@@ -198,7 +215,7 @@ def safe_get_video_settings(user_id: str = "local") -> Dict[str, Any]:
             "google_video_model": "gemini-omni-1.2-flash",
             "google_video_resolution": "720p",
             "google_video_max_clips": 8,
-            "google_video_cost_per_second_usd": 0.10,
+            "google_video_cost_per_second_usd": 0.07,
             "google_video_cost_cap_usd": 5.0,
         }
 
@@ -262,7 +279,7 @@ def estimate_google_video_max_cost(
         raw_max_usd = round(max_clips * cost_per_clip_usd, 4)
         formula = f"{max_clips} clips × ${cost_per_clip_usd:.2f}/clip"
     else:
-        cost_per_second_usd = 0.10
+        cost_per_second_usd = 0.07
         raw_max_usd = round(max_clips * float(clip_duration_s) * cost_per_second_usd, 4)
         formula = f"{max_clips} clips × {clip_duration_s:g}s × ${cost_per_second_usd:.4f}/s"
 
@@ -346,6 +363,56 @@ def parse_hashtags(hashtags_text: str) -> List[str]:
             seen.add(low)
             result.append(norm)
     return result
+
+
+_HASHTAG_TOKEN_RE = re.compile(r"^#\w+$", re.UNICODE)
+
+
+def _is_hashtag_only_line(line: str) -> bool:
+    tokens = [t for t in re.split(r"[\s,;]+", line.strip()) if t]
+    return bool(tokens) and all(_HASHTAG_TOKEN_RE.match(t) for t in tokens)
+
+
+def strip_trailing_hashtags(caption: str) -> str:
+    """Remove trailing hashtag-only lines and trailing #tag blocks cleanly.
+
+    Inline hashtags in earlier sentences or followed by prose are preserved.
+    """
+    if not caption:
+        return ""
+
+    lines = caption.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    # Drop trailing blank lines and trailing hashtag-only lines.
+    while lines and (not lines[-1].strip() or _is_hashtag_only_line(lines[-1])):
+        lines.pop()
+
+    if not lines:
+        return ""
+
+    # Strip a trailing contiguous block of #tag tokens at the end of the final line.
+    last_line = lines[-1].rstrip()
+    trailing_match = re.search(r"(?:[\s,;]+#\w+)+\s*$", last_line, flags=re.UNICODE)
+    if trailing_match:
+        candidate = last_line[: trailing_match.start()].rstrip()
+        if candidate:
+            lines[-1] = candidate
+        else:
+            lines.pop()
+            while lines and (not lines[-1].strip() or _is_hashtag_only_line(lines[-1])):
+                lines.pop()
+
+    return "\n".join(lines).rstrip()
+
+
+def build_instagram_caption(caption_body: str, hashtags: List[str]) -> str:
+    """Combine a clean caption body with exactly the deduped hashtags list."""
+    clean_body = strip_trailing_hashtags(caption_body or "")
+    deduped_tags = parse_hashtags(" ".join(str(t) for t in (hashtags or []) if str(t).strip()))
+    tags_line = " ".join(deduped_tags)
+    if clean_body and tags_line:
+        return f"{clean_body}\n\n{tags_line}"
+    return clean_body or tags_line
 
 
 def load_json_file(path: Path) -> Dict[str, Any]:
@@ -511,8 +578,10 @@ def save_plan_edits(
     plan_path = run_dir / "content" / "plan.json"
     plan_data = load_json_file(plan_path)
     deduped_tags = parse_hashtags(hashtags_text)
+    clean_caption = strip_trailing_hashtags(caption)
+    instagram_caption = build_instagram_caption(clean_caption, deduped_tags)
 
-    plan_data["caption"] = caption
+    plan_data["caption"] = clean_caption
     plan_data["hashtags"] = deduped_tags
     if youtube_title or "title" in plan_data:
         plan_data["title"] = youtube_title
@@ -521,7 +590,7 @@ def save_plan_edits(
     if not isinstance(platform_text, dict):
         platform_text = {}
     ig_block = platform_text.get("instagram") if isinstance(platform_text.get("instagram"), dict) else {}
-    ig_block["caption"] = caption
+    ig_block["caption"] = instagram_caption
     platform_text["instagram"] = ig_block
 
     yt_block = platform_text.get("youtube") if isinstance(platform_text.get("youtube"), dict) else {}

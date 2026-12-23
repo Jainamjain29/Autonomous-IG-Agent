@@ -7,11 +7,14 @@ The default model is ``gemini-omni-1.2-flash`` and remains user-configurable.
 from __future__ import annotations
 
 import base64
+import json
 import math
+import mimetypes
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlparse, urlunparse
 
 import requests
@@ -27,6 +30,7 @@ from agents.video_gen.defaults import (
     GOOGLE_VIDEO_MIN_DURATION_S,
     GOOGLE_VIDEO_POLL_INTERVAL_S,
     GOOGLE_VIDEO_POLL_TIMEOUT_S,
+    GOOGLE_VIDEO_REQUEST_TIMEOUT_S,
     VALID_GOOGLE_VIDEO_RESOLUTIONS,
     clamp_scene_duration_s,
 )
@@ -223,38 +227,87 @@ def list_google_video_models(api_key: Optional[str] = None, timeout_s: int = 30)
     return omni_models
 
 
+def _resolve_character_image_path(character: Optional[CharacterModel]) -> Optional[Path]:
+    """Return existing local path for character reference image, if provided."""
+    if character is None:
+        return None
+    raw_path = getattr(character, "image_path", None) or getattr(character, "reference_image", None)
+    if not raw_path:
+        return None
+    candidate = Path(str(raw_path).strip())
+    return candidate if candidate.is_file() else None
+
+
+def _build_interaction_input(prompt: str, character: Optional[CharacterModel]) -> Any:
+    """Build Gemini Omni Interactions API 'input' payload (list when reference image exists)."""
+    image_path = _resolve_character_image_path(character)
+    if image_path is None:
+        return prompt
+    mime_type, _ = mimetypes.guess_type(str(image_path))
+    if not mime_type:
+        mime_type = "image/png"
+    image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return [
+        {"type": "image", "data": image_b64, "mime_type": mime_type},
+        {"type": "text", "text": prompt},
+    ]
+
+
 def check_google_video_cost_cap(
     durations_s: Sequence[int],
     max_clips: int = DEFAULT_GOOGLE_VIDEO_MAX_CLIPS,
     cost_cap_usd: float = DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
     cost_per_second_usd: float = DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
+    already_spent_usd: float = 0.0,
+    already_used_clips: int = 0,
 ) -> float:
     """Validate planned clip count and estimated total cost against configured caps.
 
-    Returns estimated total cost in USD (rounded to 4 decimals); raises ValueError otherwise.
+    Includes any already-spent USD and already-used clip requests (e.g. on resume).
+    Returns total estimated cost in USD (rounded to 4 decimals); raises ValueError otherwise.
     """
     clip_count = len(durations_s)
+    total_clip_count = int(already_used_clips) + clip_count
     total_seconds = sum(clamp_scene_duration_s(d) for d in durations_s)
-    estimated_cost = total_seconds * float(cost_per_second_usd)
-    rounded_cost = round(estimated_cost, 4)
+    remaining_cost = total_seconds * float(cost_per_second_usd)
+    prior_spent = float(already_spent_usd)
+    total_estimated = prior_spent + remaining_cost
+    rounded_remaining = round(remaining_cost, 4)
+    rounded_total = round(total_estimated, 4)
 
-    if clip_count > int(max_clips):
+    if total_clip_count > int(max_clips):
+        if already_used_clips > 0:
+            raise ValueError(
+                f"Google Video cost guard refused generation: {int(already_used_clips)} already "
+                f"attempted + {clip_count} remaining = {total_clip_count} clips exceeds "
+                f"google_video_max_clips limit of {int(max_clips)} "
+                f"(already spent ${round(prior_spent, 4):.2f}, remaining estimated ${rounded_remaining:.2f}, "
+                f"cap ${float(cost_cap_usd):.2f})."
+            )
         raise ValueError(
             f"Google Video cost guard refused generation: {clip_count} clips exceeds "
             f"google_video_max_clips limit of {int(max_clips)} "
-            f"(total {total_seconds}s, estimated cost ${rounded_cost:.2f}, "
+            f"(total {total_seconds}s, estimated cost ${rounded_total:.2f}, "
             f"cap ${float(cost_cap_usd):.2f})."
         )
 
-    if estimated_cost > float(cost_cap_usd) + _COST_EPSILON:
+    if total_estimated > float(cost_cap_usd) + _COST_EPSILON:
+        if prior_spent > 0:
+            raise ValueError(
+                f"Google Video cost guard refused generation: already spent "
+                f"${round(prior_spent, 4):.2f} + remaining {total_seconds}s x "
+                f"${float(cost_per_second_usd):.2f}/s (${rounded_remaining:.2f}) = "
+                f"${rounded_total:.2f} exceeds google_video_cost_cap_usd of "
+                f"${float(cost_cap_usd):.2f} (google_video_max_clips limit {int(max_clips)})."
+            )
         raise ValueError(
             f"Google Video cost guard refused generation: {total_seconds}s x "
-            f"${float(cost_per_second_usd):.2f}/s = ${rounded_cost:.2f} exceeds "
+            f"${float(cost_per_second_usd):.2f}/s = ${rounded_total:.2f} exceeds "
             f"google_video_cost_cap_usd of ${float(cost_cap_usd):.2f} "
             f"(google_video_max_clips limit {int(max_clips)})."
         )
 
-    return rounded_cost
+    return rounded_total
 
 
 class GoogleVideoProvider(VideoProvider):
@@ -269,14 +322,14 @@ class GoogleVideoProvider(VideoProvider):
         cost_cap_usd: Optional[float] = None,
         poll_interval_s: float = GOOGLE_VIDEO_POLL_INTERVAL_S,
         poll_timeout_s: float = GOOGLE_VIDEO_POLL_TIMEOUT_S,
-        request_timeout_s: float = 180.0,
+        request_timeout_s: float = GOOGLE_VIDEO_REQUEST_TIMEOUT_S,
         retry_backoff_s: float = 1.0,
     ):
         super().__init__(
             name="google_video",
             capabilities=Capabilities(
                 supports_9x16=True,
-                supports_reference_image=False,
+                supports_reference_image=True,
                 native_clip_s=float(GOOGLE_VIDEO_DEFAULT_DURATION_S),
                 max_clip_s=float(GOOGLE_VIDEO_MAX_DURATION_S),
             ),
@@ -314,8 +367,12 @@ class GoogleVideoProvider(VideoProvider):
         self.api_key: Optional[str] = None
         self.clips_generated: int = 0
         self.accepted_requests: int = 0
+        self.accepted_or_attempted_requests: int = 0
+        self.spent_usd: float = 0.0
         self.estimated_cost_usd: float = 0.0
         self.planned_estimated_cost_usd: float = 0.0
+        self.spend_path: Optional[Path] = None
+        self.spend_records: List[Dict[str, Any]] = []
 
     @staticmethod
     def _normalize_resolution(raw: Any) -> str:
@@ -363,6 +420,87 @@ class GoogleVideoProvider(VideoProvider):
         ):
             self.cost_cap_usd = float(settings["google_video_cost_cap_usd"])
 
+    def load_spend(self, spend_path: Union[str, Path]) -> float:
+        """Load persistent spend ledger from video_gen/spend.json (if present) and resume counters."""
+        path = Path(spend_path)
+        self.spend_path = path
+        if not path.is_file():
+            return self.spent_usd
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return self.spent_usd
+        if not isinstance(data, dict):
+            return self.spent_usd
+
+        raw_requests = data.get("requests")
+        self.spend_records = [r for r in raw_requests if isinstance(r, dict)] if isinstance(raw_requests, list) else []
+
+        raw_spent = data.get("spent_usd")
+        if raw_spent is not None and not isinstance(raw_spent, bool):
+            try:
+                parsed = float(raw_spent)
+                loaded_spent = parsed if math.isfinite(parsed) and parsed >= 0 else 0.0
+            except (TypeError, ValueError):
+                loaded_spent = 0.0
+        else:
+            loaded_spent = sum(
+                float(r.get("cost_usd", 0.0) or 0.0)
+                for r in self.spend_records
+            )
+
+        self.spent_usd = round(loaded_spent, 4)
+        self.estimated_cost_usd = self.spent_usd
+        self.accepted_or_attempted_requests = len(self.spend_records)
+        self.accepted_requests = sum(
+            1 for r in self.spend_records if r.get("status") in ("accepted", "failed_after_accept")
+        )
+        return self.spent_usd
+
+    def save_spend(self) -> Optional[Path]:
+        """Atomically persist spend ledger to video_gen/spend.json."""
+        if self.spend_path is None:
+            return None
+        self.spend_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "engine": self.name,
+            "spent_usd": round(self.spent_usd, 4),
+            "requests": self.spend_records,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_path = self.spend_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.spend_path)
+        return self.spend_path
+
+    def _record_request(
+        self,
+        scene_id: Any,
+        duration_s: int,
+        cost_usd: float,
+        status: str,
+        error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a billed/potentially-billed request and persist spend.json immediately."""
+        entry: Dict[str, Any] = {
+            "scene_id": scene_id,
+            "duration_s": duration_s,
+            "cost_usd": round(cost_usd, 4),
+            "status": status,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        if error:
+            entry["error"] = _redact_key(error, self.api_key)
+
+        self.spend_records.append(entry)
+        self.accepted_or_attempted_requests += 1
+        if status in ("accepted", "failed_after_accept"):
+            self.accepted_requests += 1
+        self.spent_usd = round(self.spent_usd + cost_usd, 4)
+        self.estimated_cost_usd = self.spent_usd
+        self.save_spend()
+        return entry
+
     def check_cost_guard(self, planned_durations_s: Sequence[int]) -> float:
         """Refuse generation before any HTTP request if clip count or estimated cost exceeds caps."""
         estimated = check_google_video_cost_cap(
@@ -370,6 +508,8 @@ class GoogleVideoProvider(VideoProvider):
             max_clips=self.max_clips,
             cost_cap_usd=self.cost_cap_usd,
             cost_per_second_usd=self.cost_per_second_usd,
+            already_spent_usd=self.spent_usd,
+            already_used_clips=self.accepted_or_attempted_requests,
         )
         self.planned_estimated_cost_usd = estimated
         return estimated
@@ -381,8 +521,10 @@ class GoogleVideoProvider(VideoProvider):
             "google_video_model": self.resolved_model or self.google_video_model,
             "google_video_resolution": self.resolution,
             "estimated_cost_usd": round(self.estimated_cost_usd, 4),
+            "spent_usd": round(self.spent_usd, 4),
             "cost_per_second_usd": self.cost_per_second_usd,
             "accepted_requests": self.accepted_requests,
+            "accepted_or_attempted_requests": self.accepted_or_attempted_requests,
             "max_clips": self.max_clips,
             "cost_cap_usd": self.cost_cap_usd,
         }
@@ -417,8 +559,17 @@ class GoogleVideoProvider(VideoProvider):
         )
 
     def prepare(self, run_ctx: Dict[str, Any], character: CharacterModel) -> None:
-        """Load settings, enforce planned cost cap, resolve API key, and validate model."""
+        """Load settings & persistent spend, enforce planned cost cap, resolve API key, and validate model."""
         _ = character
+        if isinstance(run_ctx, dict):
+            spend_target: Optional[Path] = None
+            if run_ctx.get("agent_dir"):
+                spend_target = Path(run_ctx["agent_dir"]) / "spend.json"
+            elif run_ctx.get("run_dir"):
+                spend_target = Path(run_ctx["run_dir"]) / "video_gen" / "spend.json"
+            if spend_target is not None and self.spend_path != spend_target:
+                self.load_spend(spend_target)
+
         if isinstance(run_ctx, dict) and isinstance(run_ctx.get("video_settings"), dict):
             self.apply_settings(run_ctx["video_settings"])
         else:
@@ -438,10 +589,10 @@ class GoogleVideoProvider(VideoProvider):
         self._resolve_model()
 
     def _check_running_cap(self, duration_s: int) -> float:
-        """Refuse a scene request if accepting it would exceed max_clips or cost_cap_usd."""
+        """Refuse a scene request if attempting it would exceed max_clips or cost_cap_usd."""
         scene_cost = duration_s * self.cost_per_second_usd
-        next_count = self.accepted_requests + 1
-        next_total = self.estimated_cost_usd + scene_cost
+        next_count = self.accepted_or_attempted_requests + 1
+        next_total = self.spent_usd + scene_cost
 
         if next_count > self.max_clips:
             raise ValueError(
@@ -451,7 +602,7 @@ class GoogleVideoProvider(VideoProvider):
         if next_total > self.cost_cap_usd + _COST_EPSILON:
             raise ValueError(
                 f"Google Video running cost guard refused request: cumulative cost "
-                f"${round(self.estimated_cost_usd, 4):.2f} + ${round(scene_cost, 4):.2f} = "
+                f"${round(self.spent_usd, 4):.2f} + ${round(scene_cost, 4):.2f} = "
                 f"${round(next_total, 4):.2f} exceeds google_video_cost_cap_usd of "
                 f"${self.cost_cap_usd:.2f}."
             )
@@ -487,35 +638,53 @@ class GoogleVideoProvider(VideoProvider):
             prompt_parts.append(f"Scene: {visual_prompt}")
         prompt = "\n\n".join(prompt_parts) or str(scene.get("narration", "")).strip()
 
-        # POST /v1beta/interactions (retries at most once on 429/5xx, NEVER on Timeout)
-        payload = self._post_interaction(prompt=prompt, duration_s=duration_s)
+        interaction_input = _build_interaction_input(prompt=prompt, character=character)
 
-        # Request was accepted (HTTP 2xx): count it toward the running cap immediately,
+        # POST /v1beta/interactions (retries at most once on 429/5xx; NEVER on Timeout/ConnectionError)
+        payload = self._post_interaction(
+            prompt=interaction_input,
+            duration_s=duration_s,
+            scene_id=scene_id,
+            scene_cost=scene_cost,
+        )
+
+        # Request was accepted (HTTP 2xx): count & persist it immediately,
         # even if response parsing, file polling, downloading, or probing fails later.
-        self.accepted_requests += 1
-        self.estimated_cost_usd = round(self.estimated_cost_usd + scene_cost, 4)
+        entry = self._record_request(
+            scene_id=scene_id,
+            duration_s=duration_s,
+            cost_usd=scene_cost,
+            status="accepted",
+        )
 
-        video_item = _parse_interaction_video(payload)
-        out_path = Path(out_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            video_item = _parse_interaction_video(payload)
+            out_path = Path(out_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if "data" in video_item:
-            raw_data = video_item["data"].strip()
-            if "," in raw_data and raw_data.startswith("data:"):
-                raw_data = raw_data.split(",", 1)[1]
-            try:
-                video_bytes = base64.b64decode(raw_data)
-            except Exception as exc:
-                raise RuntimeError(f"Failed to decode base64 video data: {exc}") from exc
-            out_path.write_bytes(video_bytes)
-        else:
-            video_uri = video_item["uri"]
-            file_id = _extract_file_id(video_uri)
-            self._wait_for_file_active(file_id)
-            self._download_clip(video_uri=video_uri, dest_path=out_path)
+            if "data" in video_item:
+                raw_data = video_item["data"].strip()
+                if "," in raw_data and raw_data.startswith("data:"):
+                    raw_data = raw_data.split(",", 1)[1]
+                try:
+                    video_bytes = base64.b64decode(raw_data)
+                except Exception as exc:
+                    raise RuntimeError(f"Failed to decode base64 video data: {exc}") from exc
+                out_path.write_bytes(video_bytes)
+            else:
+                video_uri = video_item["uri"]
+                file_id = _extract_file_id(video_uri)
+                self._wait_for_file_active(file_id)
+                self._download_clip(video_uri=video_uri, dest_path=out_path)
 
-        # Always probe actual video file on disk; never trust API metadata
-        probed_dur, probed_w, probed_h = probe_video(out_path)
+            # Always probe actual video file on disk; never trust API metadata
+            probed_dur, probed_w, probed_h = probe_video(out_path)
+        except Exception as exc:
+            entry["status"] = "failed_after_accept"
+            entry["error"] = _redact_key(str(exc), self.api_key)
+            self.save_spend()
+            raise
+
         self.clips_generated += 1
 
         return ClipInfo(
@@ -527,11 +696,18 @@ class GoogleVideoProvider(VideoProvider):
             provider=self.name,
         )
 
-    def _post_interaction(self, prompt: str, duration_s: int) -> Dict[str, Any]:
+    def _post_interaction(
+        self,
+        prompt: Any,
+        duration_s: int,
+        *,
+        scene_id: Any = None,
+        scene_cost: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """POST /v1beta/interactions with at most one retry ONLY on HTTP 429 or 5xx.
 
-        NEVER retries after requests.Timeout / read timeout because the request may
-        already have been accepted and billed.
+        NEVER retries after requests.Timeout or requests.ConnectionError because the
+        request may already have been accepted and billed; counts both toward spend.
         """
         assert self.api_key is not None and self.resolved_model is not None
         url = f"{GEMINI_API_BASE}/interactions"
@@ -565,8 +741,30 @@ class GoogleVideoProvider(VideoProvider):
                 )
             except requests.Timeout as exc:
                 # NEVER retry timeouts: clip may already be billed.
+                if scene_cost is not None:
+                    self._record_request(
+                        scene_id=scene_id,
+                        duration_s=duration_s,
+                        cost_usd=scene_cost,
+                        status="timeout",
+                        error=str(exc),
+                    )
                 raise TimeoutError(
                     f"Google Video request timed out (not retried to avoid double billing): "
+                    f"{_redact_key(str(exc), self.api_key)}"
+                ) from exc
+            except requests.ConnectionError as exc:
+                # NEVER retry dropped connections: request may already be billed.
+                if scene_cost is not None:
+                    self._record_request(
+                        scene_id=scene_id,
+                        duration_s=duration_s,
+                        cost_usd=scene_cost,
+                        status="connection_error",
+                        error=str(exc),
+                    )
+                raise RuntimeError(
+                    f"Google Video connection error (not retried to avoid double billing): "
                     f"{_redact_key(str(exc), self.api_key)}"
                 ) from exc
             except Exception as exc:
