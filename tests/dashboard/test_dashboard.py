@@ -1,0 +1,546 @@
+"""Unit and Streamlit AppTest tests for the unified dashboard."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
+
+from core.contracts import AgentResult, RunSpec
+from core.pipeline import approve
+from core.runfolder import create_run, get_run_dir, load_run, save_run, update_stage_status
+from dashboard.helpers import (
+    DEFAULT_ALLOWED_IMAGE_EXTS,
+    DEFAULT_ALLOWED_VIDEO_EXTS,
+    estimate_google_video_max_cost,
+    extract_ai_suggestions,
+    format_ist_12h,
+    parse_hashtags,
+    save_plan_edits,
+    save_uploaded_file,
+    translate_error_message,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+APP_PATH = str(REPO_ROOT / "dashboard" / "app.py")
+
+
+class _FakeUpload:
+    """Minimal Streamlit UploadedFile stand-in."""
+
+    def __init__(self, name: str, data: bytes):
+        self.name = name
+        self._data = data
+
+    def getvalue(self) -> bytes:
+        return self._data
+
+    def getbuffer(self) -> memoryview:
+        return memoryview(self._data)
+
+
+def _seed_run(
+    base_dir: Path,
+    *,
+    status: str = "PENDING_APPROVAL",
+    mode: str = "generate",
+    topic: str = "AI Agents 101",
+    platforms: list[str] | None = None,
+    qc_passed: bool = True,
+    qc_checks: list[dict] | None = None,
+    ai_suggestions: list[dict] | None = None,
+    caption: str = "Build smarter workflows today!",
+    hashtags: list[str] | None = None,
+    youtube_title: str = "AI Agents Explained",
+    youtube_description: str = "Quick breakdown of multi-agent automation.",
+    posting_result: dict | None = None,
+    error: str | None = None,
+    worker_pid: int | None = None,
+) -> str:
+    spec = RunSpec(
+        mode=mode,
+        topic=topic,
+        platforms=platforms or ["instagram", "youtube"],
+    )
+    run_id = create_run(spec, base_dir=base_dir)
+    run_dir = get_run_dir(run_id, base_dir=base_dir)
+
+    # content/plan.json
+    content_dir = run_dir / "content"
+    content_dir.mkdir(parents=True, exist_ok=True)
+    plan_data = {
+        "caption": caption,
+        "title": youtube_title,
+        "hashtags": hashtags if hashtags is not None else ["#ai", "#automation", "#coding"],
+        "scenes": [{"id": 1, "narration": "Hello world", "visual_prompt": "Tech scene", "duration_hint_s": 5.0}],
+        "platform_text": {
+            "instagram": {"caption": caption},
+            "youtube": {"title": youtube_title, "description": youtube_description},
+        },
+    }
+    (content_dir / "plan.json").write_text(json.dumps(plan_data, indent=2), encoding="utf-8")
+
+    # qc/report.json
+    qc_dir = run_dir / "qc"
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    checks = qc_checks if qc_checks is not None else [
+        {
+            "name": "text_instagram_caption_present",
+            "passed": qc_passed,
+            "severity": "blocker",
+            "detail": "Instagram caption checked" if qc_passed else "Instagram caption is empty or missing",
+        },
+        {
+            "name": "text_instagram_hook_length",
+            "passed": False,
+            "severity": "warn",
+            "detail": "Hook is slightly long for feed preview",
+        },
+    ]
+    report_data = {
+        "passed": qc_passed,
+        "checks": checks,
+        "ai_review": {
+            "enabled": True,
+            "model": "gemini-2.5-flash",
+            "suggestions": ai_suggestions
+            if ai_suggestions is not None
+            else [
+                {"area": "hook", "suggestion": "Start with a concrete statistic in the first 2 seconds."},
+                {"area": "hashtags", "suggestion": "Replace broad tags with niche creator tags."},
+            ],
+            "error": None,
+        },
+    }
+    (qc_dir / "report.json").write_text(json.dumps(report_data, indent=2), encoding="utf-8")
+
+    # posting/result.json
+    if posting_result is not None:
+        posting_dir = run_dir / "posting"
+        posting_dir.mkdir(parents=True, exist_ok=True)
+        (posting_dir / "result.json").write_text(json.dumps(posting_result, indent=2), encoding="utf-8")
+
+    # Update stages & status
+    update_stage_status(run_dir, "content", "ok", summary="Plan generated")
+    update_stage_status(run_dir, "video_gen", "ok", summary="Clips generated")
+    update_stage_status(run_dir, "sync_merge", "ok", summary="Merged video")
+    update_stage_status(
+        run_dir,
+        "qc",
+        "ok" if qc_passed else "failed",
+        summary="QC passed" if qc_passed else "QC failed",
+        outputs={"report": str(qc_dir / "report.json")},
+    )
+    if status == "COMPLETED":
+        update_stage_status(run_dir, "posting", "ok", summary="Published")
+
+    meta = load_run(run_dir)
+    if status == "APPROVED":
+        meta["status"] = "PENDING_APPROVAL"
+        save_run(run_dir, meta)
+        approve(run_id, reviewer="tester", base_dir=base_dir)
+        meta = load_run(run_dir)
+    else:
+        meta["status"] = status
+        if error:
+            meta["error"] = error
+        meta["worker_pid"] = worker_pid
+        save_run(run_dir, meta)
+
+    return run_id
+
+
+class TestDashboardHelpers(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_format_ist_12h(self) -> None:
+        self.assertEqual(format_ist_12h("2026-12-23T10:15:00+00:00"), "03:45 PM IST, 23 Dec 2026")
+        self.assertEqual(format_ist_12h("2026-12-23T10:15:00Z"), "03:45 PM IST, 23 Dec 2026")
+        self.assertEqual(
+            format_ist_12h(datetime(2026, 12, 23, 0, 5, 0, tzinfo=timezone.utc)),
+            "05:35 AM IST, 23 Dec 2026",
+        )
+        self.assertEqual(format_ist_12h(datetime(2026, 12, 23, 18, 30, 0)), "12:00 AM IST, 24 Dec 2026")
+        self.assertEqual(format_ist_12h(None), "—")
+        self.assertEqual(format_ist_12h("not-a-date"), "not-a-date")
+
+    def test_save_uploaded_file_uses_uuid_and_sanitizes_ext(self) -> None:
+        run_id = create_run(RunSpec(mode="video"), base_dir=self.base_dir)
+        upload = _FakeUpload("../../evil/path/my clip.MP4", b"fake-video-bytes")
+        saved = save_uploaded_file(
+            upload,
+            run_id=run_id,
+            base_dir=self.base_dir,
+            allowed_extensions=DEFAULT_ALLOWED_VIDEO_EXTS,
+            default_ext=".mp4",
+        )
+        expected_parent = (get_run_dir(run_id, base_dir=self.base_dir) / "uploads").resolve()
+        self.assertEqual(saved.parent, expected_parent)
+        self.assertRegex(saved.name, r"^upload_[0-9a-f]{32}\.mp4$")
+        self.assertNotIn("evil", saved.name)
+        self.assertNotIn("my clip", saved.name)
+        self.assertEqual(saved.read_bytes(), b"fake-video-bytes")
+
+        # File-like object support
+        saved_img = save_uploaded_file(
+            io.BytesIO(b"png-bytes"),
+            run_id=run_id,
+            base_dir=self.base_dir,
+            allowed_extensions=DEFAULT_ALLOWED_IMAGE_EXTS,
+            default_ext=".png",
+            filename="avatar.png",
+        )
+        self.assertRegex(saved_img.name, r"^upload_[0-9a-f]{32}\.png$")
+        self.assertEqual(saved_img.read_bytes(), b"png-bytes")
+
+    def test_estimate_google_video_max_cost(self) -> None:
+        # Real core.settings.service.get_video_settings() schema (capped: 8 * 10 * 0.10 = 8.0 > 5.0)
+        est_real = estimate_google_video_max_cost(
+            {
+                "google_video_max_clips": 8,
+                "google_video_cost_per_second_usd": 0.10,
+                "google_video_cost_cap_usd": 5.0,
+            }
+        )
+        self.assertEqual(est_real["max_clips"], 8)
+        self.assertAlmostEqual(est_real["raw_max_usd"], 8.0)
+        self.assertAlmostEqual(est_real["cost_cap_usd"], 5.0)
+        self.assertAlmostEqual(est_real["effective_max_usd"], 5.0)
+        self.assertTrue(est_real["capped"])
+        self.assertIn("10s", est_real["formula"])
+
+        # Short per-second schema (capped)
+        est = estimate_google_video_max_cost(
+            {"max_clips": 5, "cost_per_second_usd": 0.20, "cost_cap_usd": 6.0}
+        )
+        self.assertEqual(est["max_clips"], 5)
+        self.assertAlmostEqual(est["raw_max_usd"], 10.0)
+        self.assertAlmostEqual(est["cost_cap_usd"], 6.0)
+        self.assertAlmostEqual(est["effective_max_usd"], 6.0)
+        self.assertTrue(est["capped"])
+        self.assertIn("10s", est["formula"])
+
+        # Per-second schema (uncapped)
+        est_uncapped = estimate_google_video_max_cost(
+            {"max_clips": 3, "cost_per_second_usd": 0.10, "cost_cap_usd": 10.0}
+        )
+        self.assertAlmostEqual(est_uncapped["raw_max_usd"], 3.0)
+        self.assertAlmostEqual(est_uncapped["effective_max_usd"], 3.0)
+        self.assertFalse(est_uncapped["capped"])
+
+        # Fallback to legacy veo_cost_per_clip_usd schema
+        est_legacy = estimate_google_video_max_cost(
+            {"veo_max_clips": 4, "veo_cost_per_clip_usd": 0.75, "veo_cost_cap_usd": 5.0}
+        )
+        self.assertAlmostEqual(est_legacy["raw_max_usd"], 3.0)
+        self.assertAlmostEqual(est_legacy["effective_max_usd"], 3.0)
+        self.assertFalse(est_legacy["capped"])
+
+    def test_parse_hashtags_dedupes_case_insensitive(self) -> None:
+        tags = parse_hashtags("ai, #AI  #Coding\n#coding; python")
+        self.assertEqual(tags, ["#ai", "#Coding", "#python"])
+
+    def test_extract_ai_suggestions_structured(self) -> None:
+        report = {
+            "ai_review": {
+                "suggestions": [
+                    {"area": "hook", "suggestion": "Shorten opening sentence."},
+                    {"area": "pacing", "suggestion": "Cut pause after scene 2."},
+                ]
+            }
+        }
+        self.assertEqual(
+            extract_ai_suggestions(report),
+            [
+                {"area": "hook", "suggestion": "Shorten opening sentence."},
+                {"area": "pacing", "suggestion": "Cut pause after scene 2."},
+            ],
+        )
+        self.assertEqual(extract_ai_suggestions({"ai_review": {"suggestions": "not json"}}), [])
+
+    def test_translate_error_message(self) -> None:
+        msg = translate_error_message("Publish refused: content/plan.json changed since approval (sha256 mismatch).")
+        self.assertIn("changed after you approved", msg)
+        self.assertIn("sha256 mismatch", msg)
+
+    def test_save_plan_edits_updates_plan_invalidates_approval_and_reruns_qc(self) -> None:
+        run_id = _seed_run(self.base_dir, status="APPROVED", qc_passed=True)
+        run_dir = get_run_dir(run_id, base_dir=self.base_dir)
+        self.assertEqual(load_run(run_dir)["status"], "APPROVED")
+
+        fake_qc_result = AgentResult(
+            status="failed",
+            outputs={"report": str(run_dir / "qc" / "report.json")},
+            summary="QC failed on 1 blocker(s)",
+            error="QC failed on 1 blocker(s): text_instagram_hashtags_max",
+        )
+
+        def _fake_qc_run(qc_self, task):
+            # Confirm plan.json was updated before QC ran
+            plan_now = json.loads((Path(task.run_dir) / "content" / "plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan_now["caption"], "Updated caption")
+            self.assertEqual(plan_now["hashtags"], ["#one", "#two", "#three", "#four", "#five", "#six"])
+            (Path(task.run_dir) / "qc" / "report.json").write_text(
+                json.dumps(
+                    {
+                        "passed": False,
+                        "checks": [
+                            {
+                                "name": "text_instagram_hashtags_max",
+                                "passed": False,
+                                "severity": "blocker",
+                                "detail": "Too many hashtags (6 > 5)",
+                            }
+                        ],
+                        "ai_review": {"enabled": False, "model": "", "suggestions": [], "error": None},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return fake_qc_result
+
+        with patch("agents.qc.agent.QCAgent.run", _fake_qc_run):
+            result = save_plan_edits(
+                run_id=run_id,
+                caption="Updated caption",
+                hashtags_text="#one one #two #three #four #five #six",
+                youtube_title="New YT Title",
+                youtube_description="New YT Description",
+                base_dir=self.base_dir,
+            )
+
+        self.assertTrue(result["approval_invalidated"])
+        self.assertFalse(result["qc_report"]["passed"])
+
+        # Prior approval must be revoked and status returned to PENDING_APPROVAL
+        meta = load_run(run_dir)
+        self.assertEqual(meta["status"], "PENDING_APPROVAL")
+        self.assertEqual(meta["stages"]["qc"]["status"], "failed")
+        approval_data = json.loads((run_dir / "approval.json").read_text(encoding="utf-8"))
+        self.assertFalse(approval_data["approved"])
+
+        plan_saved = json.loads((run_dir / "content" / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan_saved["caption"], "Updated caption")
+        self.assertEqual(plan_saved["platform_text"]["instagram"]["caption"], "Updated caption")
+        self.assertEqual(plan_saved["platform_text"]["youtube"]["title"], "New YT Title")
+        self.assertEqual(plan_saved["platform_text"]["youtube"]["description"], "New YT Description")
+        self.assertEqual(plan_saved["hashtags"], ["#one", "#two", "#three", "#four", "#five", "#six"])
+
+
+class TestDashboardAppTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.runs_dir = Path(self._tmp.name)
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "IG_AGENT_RUNS_DIR": str(self.runs_dir),
+                "IG_AGENT_DISABLE_DOTENV": "1",
+                "IG_USERNAME": "@test_creator_account",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def _collect_all_text(self, at: AppTest) -> str:
+        parts = []
+        for elem in (
+            list(at.markdown)
+            + list(at.warning)
+            + list(at.error)
+            + list(at.success)
+            + list(at.info)
+            + list(at.caption)
+        ):
+            if hasattr(elem, "value") and elem.value is not None:
+                parts.append(str(elem.value))
+        return "\n".join(parts)
+
+    def _button_by_label(self, at: AppTest, label_substring: str):
+        for btn in at.button:
+            if label_substring in btn.label:
+                return btn
+        raise AssertionError(f"Button containing {label_substring!r} not found. Available: {[b.label for b in at.button]}")
+
+    def _selectbox_by_label(self, at: AppTest, label_substring: str):
+        for sb in at.selectbox:
+            if label_substring in sb.label:
+                return sb
+        raise AssertionError(
+            f"Selectbox containing {label_substring!r} not found. Available: {[s.label for s in at.selectbox]}"
+        )
+
+    def test_new_run_page_validation_and_google_video_cost_warning(self) -> None:
+        fake_vs = {
+            "video_engine": "ai_code",
+            "max_clips": 5,
+            "cost_per_second_usd": 0.25,
+            "cost_cap_usd": 8.0,
+        }
+        with patch("dashboard.helpers.safe_get_video_settings", return_value=fake_vs):
+            at = AppTest.from_file(APP_PATH, default_timeout=15)
+            at.run()
+            self.assertEqual(len(at.exception), 0)
+
+            # Empty topic triggers validation error
+            self._button_by_label(at, "Start Run").click().run()
+            self.assertEqual(len(at.exception), 0)
+            self.assertTrue(any("Topic is required" in e.value for e in at.error))
+
+            # Select google_video explicitly -> shows max cost warning
+            self._selectbox_by_label(at, "Video Engine Override").select("google_video").run()
+            self.assertEqual(len(at.exception), 0)
+            warnings = "\n".join(w.value for w in at.warning)
+            self.assertIn("google_video", warnings)
+            self.assertIn("$8.00", warnings)
+            self.assertIn("10s", warnings)
+
+    def test_new_run_page_shows_cost_warning_when_default_is_google_video(self) -> None:
+        fake_vs = {
+            "video_engine": "google_video",
+            "max_clips": 4,
+            "cost_per_second_usd": 0.15,
+            "cost_cap_usd": 10.0,
+        }
+        with patch("dashboard.helpers.safe_get_video_settings", return_value=fake_vs):
+            at = AppTest.from_file(APP_PATH, default_timeout=15)
+            at.run()
+            self.assertEqual(len(at.exception), 0)
+            warnings = "\n".join(w.value for w in at.warning)
+            self.assertIn("google_video", warnings)
+            self.assertIn("$6.00", warnings)
+
+    def test_runs_page_pending_approval_qc_pass_and_reject_requires_reason(self) -> None:
+        _seed_run(self.runs_dir, status="PENDING_APPROVAL", qc_passed=True)
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        text = self._collect_all_text(at)
+        self.assertIn("Blockers", text)
+        self.assertIn("Warnings", text)
+        self.assertIn("hook", text)
+        self.assertIn("Start with a concrete statistic", text)
+        self.assertIn("hashtags", text)
+        self.assertIn("IST", text)
+
+        # Editable metadata fields populated
+        text_areas = {ta.label: ta.value for ta in at.text_area}
+        text_inputs = {ti.label: ti.value for ti in at.text_input}
+        self.assertEqual(text_areas["Caption (Instagram / default)"], "Build smarter workflows today!")
+        self.assertEqual(text_inputs["Hashtags (space or comma separated)"], "#ai #automation #coding")
+        self.assertEqual(text_inputs["YouTube Title"], "AI Agents Explained")
+        self.assertEqual(text_areas["YouTube Description"], "Quick breakdown of multi-agent automation.")
+
+        # Approve enabled when QC passed
+        approve_btn = self._button_by_label(at, "Approve")
+        self.assertFalse(approve_btn.disabled)
+
+        # Reject requires non-empty reason
+        self._button_by_label(at, "Reject").click().run()
+        self.assertEqual(len(at.exception), 0)
+        self.assertTrue(any("rejection reason" in e.value.lower() for e in at.error))
+
+    def test_runs_page_approve_disabled_when_qc_failed(self) -> None:
+        _seed_run(self.runs_dir, status="PENDING_APPROVAL", qc_passed=False)
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        approve_btn = self._button_by_label(at, "Approve")
+        self.assertTrue(approve_btn.disabled)
+
+    def test_runs_page_publish_requires_second_confirmation_naming_account_and_platforms(self) -> None:
+        _seed_run(
+            self.runs_dir,
+            status="APPROVED",
+            platforms=["instagram", "youtube"],
+            qc_passed=True,
+        )
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        # Click Publish (first step) -> confirmation UI appears
+        self._button_by_label(at, "Publish").click().run()
+        self.assertEqual(len(at.exception), 0)
+
+        warnings = "\n".join(w.value for w in at.warning)
+        self.assertIn("@test_creator_account", warnings)
+        self.assertIn("instagram, youtube", warnings)
+
+        confirm_btn = self._button_by_label(at, "Confirm Publish")
+        self.assertTrue(confirm_btn.disabled)
+
+        # Checking confirmation box enables Confirm Publish
+        at.checkbox[0].check().run()
+        confirm_btn = self._button_by_label(at, "Confirm Publish")
+        self.assertFalse(confirm_btn.disabled)
+
+    def test_runs_page_publish_disabled_when_publishing(self) -> None:
+        _seed_run(self.runs_dir, status="PUBLISHING", qc_passed=True)
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        warnings = "\n".join(w.value for w in at.warning)
+        self.assertIn("check Instagram first", warnings)
+        pub_btn = self._button_by_label(at, "Publish")
+        self.assertTrue(pub_btn.disabled)
+
+    def test_runs_page_shows_permalink_when_completed(self) -> None:
+        _seed_run(
+            self.runs_dir,
+            status="COMPLETED",
+            qc_passed=True,
+            posting_result={
+                "posts": [
+                    {
+                        "platform": "instagram",
+                        "status": "published",
+                        "platform_post_id": "ig_12345",
+                        "permalink": "https://www.instagram.com/reel/ABC123/",
+                        "error": None,
+                    }
+                ]
+            },
+        )
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        text = self._collect_all_text(at)
+        self.assertIn("https://www.instagram.com/reel/ABC123/", text)
+
+    def test_ai_settings_page_embeds_cleanly(self) -> None:
+        at = AppTest.from_file(APP_PATH, default_timeout=20)
+        at.run()
+        at.sidebar.radio[0].set_value("AI Settings").run()
+        self.assertEqual(len(at.exception), 0)
+        titles = [t.value for t in at.title]
+        self.assertTrue(any("AI Model & Gateway Settings" in t for t in titles))
+
+
+if __name__ == "__main__":
+    unittest.main()
