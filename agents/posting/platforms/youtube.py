@@ -18,11 +18,15 @@ class YouTubeAdapter(PublishAdapter):
     If not configured, returns status 'skipped' with 'not configured: Google OAuth not set up'.
     """
 
-    def __init__(self):
+    def __init__(self, user_id: str = "local"):
         super().__init__(platform="youtube")
+        self.user_id = (user_id or "").strip() or "local"
 
-    def _is_oauth_configured(self) -> bool:
-        """Check if Google/YouTube OAuth credentials are set in settings or environment."""
+    def _is_oauth_configured(self, user_id: str = "local") -> bool:
+        """Check if Google/YouTube OAuth credentials are set (local user only)."""
+        effective_user_id = (user_id or "").strip() or "local"
+        if effective_user_id != "local":
+            return False
         oauth_keys = [
             "GOOGLE_CLIENT_SECRET",
             "GOOGLE_CLIENT_ID",
@@ -44,6 +48,7 @@ class YouTubeAdapter(PublishAdapter):
         title: Optional[str] = None,
         description: Optional[str] = None,
         privacy: Optional[str] = None,
+        user_id: Optional[str] = None,
         **kwargs: Any,
     ) -> PublishRecord:
         """Publish video to YouTube Shorts.
@@ -55,7 +60,20 @@ class YouTubeAdapter(PublishAdapter):
             title: YouTube video title.
             description: YouTube video description.
             privacy: 'private', 'unlisted', or 'public'. Defaults to 'private'.
+            user_id: Run owner ID. Non-local users return skipped until YouTube OAuth is per-user.
         """
+        effective_user_id = (user_id if user_id is not None else self.user_id) or "local"
+        effective_user_id = str(effective_user_id).strip() or "local"
+
+        if effective_user_id != "local":
+            return PublishRecord(
+                platform="youtube",
+                status="skipped",
+                platform_post_id=None,
+                permalink=None,
+                error="skipped: YouTube not connected",
+            )
+
         video_file = Path(video_path)
         if not video_file.exists() or video_file.stat().st_size == 0:
             return PublishRecord(
@@ -69,7 +87,7 @@ class YouTubeAdapter(PublishAdapter):
         privacy_status = privacy or DEFAULT_PRIVACY
 
         # Config check
-        if not self._is_oauth_configured():
+        if not self._is_oauth_configured(user_id=effective_user_id):
             return PublishRecord(
                 platform="youtube",
                 status="skipped",

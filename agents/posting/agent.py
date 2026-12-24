@@ -39,7 +39,7 @@ class PostingAgent(BaseAgent):
         if platform == "instagram":
             return InstagramAdapter(user_id=user_id)
         elif platform == "youtube":
-            return YouTubeAdapter()
+            return YouTubeAdapter(user_id=user_id)
         return None
 
     def run(self, task: AgentTask) -> AgentResult:
@@ -287,14 +287,25 @@ class PostingAgent(BaseAgent):
                             pub_kwargs["user_id"] = user_id
                         record = adapter.publish(**pub_kwargs)
                     elif platform_name == "youtube":
-                        record = adapter.publish(
-                            video_path=str(video_file),
-                            text=final_ig_caption,
-                            dry_run=effective_dry_run,
-                            title=yt_title,
-                            description=yt_desc,
-                            privacy=yt_privacy,
-                        )
+                        yt_kwargs: Dict[str, Any] = {
+                            "video_path": str(video_file),
+                            "text": final_ig_caption,
+                            "dry_run": effective_dry_run,
+                            "title": yt_title,
+                            "description": yt_desc,
+                            "privacy": yt_privacy,
+                        }
+                        try:
+                            sig = inspect.signature(adapter.publish)
+                            accepts_user_id = "user_id" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                        except (TypeError, ValueError):
+                            accepts_user_id = False
+                        if accepts_user_id:
+                            yt_kwargs["user_id"] = user_id
+                        record = adapter.publish(**yt_kwargs)
                     else:
                         record = adapter.publish(
                             video_path=str(video_file),

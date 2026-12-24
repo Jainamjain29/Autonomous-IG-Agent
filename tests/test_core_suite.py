@@ -15,6 +15,7 @@ import unittest
 
 from tests.core import test_storage_ownership as _test_storage_ownership  # noqa: F401
 from tests.core import test_provider_catalog as _test_provider_catalog  # noqa: F401
+from tests.core import test_non_local_key_isolation as _test_non_local_key_isolation  # noqa: F401
 
 _CORE_TEST_DIR = Path(__file__).resolve().parent / "core"
 

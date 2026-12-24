@@ -224,11 +224,12 @@ def safe_get_video_settings(user_id: str = "local") -> Dict[str, Any]:
 def resolve_effective_video_engine(
     selected_override: Optional[str],
     video_settings: Optional[Dict[str, Any]] = None,
+    user_id: str = "local",
 ) -> str:
     """Resolve the active video engine from explicit run override or AI Settings default."""
     if selected_override and str(selected_override).strip():
         return str(selected_override).strip().lower()
-    vs = video_settings if video_settings is not None else safe_get_video_settings()
+    vs = video_settings if video_settings is not None else safe_get_video_settings(user_id=user_id)
     return str(vs.get("video_engine") or "ai_code").strip().lower()
 
 
@@ -240,6 +241,7 @@ def is_paid_video_engine(engine: Optional[str]) -> bool:
 def estimate_google_video_max_cost(
     video_settings: Optional[Dict[str, Any]] = None,
     clip_duration_s: float = GOOGLE_VIDEO_DEFAULT_CLIP_S,
+    user_id: str = "local",
 ) -> Dict[str, Any]:
     """Estimate maximum possible cost for google_video from video settings.
 
@@ -247,7 +249,7 @@ def estimate_google_video_max_cost(
     keys returned by `core.settings.service.get_video_settings()` (falling back to
     short `max_clips`/`cost_per_second_usd`/`cost_cap_usd` or legacy `veo_*` keys).
     """
-    vs = video_settings if video_settings is not None else safe_get_video_settings()
+    vs = video_settings if video_settings is not None else safe_get_video_settings(user_id=user_id)
 
     raw_clips = vs.get("google_video_max_clips")
     if raw_clips is None:

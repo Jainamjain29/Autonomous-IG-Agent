@@ -92,7 +92,8 @@ def render_new_run_page() -> None:
     st.title("🎬 New Run")
     st.caption("Configure a content generation run and launch it in the background.")
 
-    video_settings = safe_get_video_settings()
+    current_user_id = str(st.session_state.get("user_id") or "local").strip() or "local"
+    video_settings = safe_get_video_settings(user_id=current_user_id)
 
     mode_label_map = {
         "generate — Generate from topic": "generate",

@@ -148,19 +148,19 @@ class ContentAgent(BaseAgent):
             {"role": "user", "content": user_prompt},
         ]
 
-        # 3. Call core LLM
-        # Model choice comes ONLY from config/agents.yaml via core.llm
-        llm_kwargs: Dict[str, Any] = {}
-        provider = self.provider or os.getenv("LLM_PROVIDER")
-        if provider:
-            llm_kwargs["provider"] = provider
-
         user_id = (
             getattr(task, "user_id", None)
             or getattr(task.spec, "user_id", None)
             or "local"
         )
         user_id = str(user_id).strip() or "local"
+
+        # 3. Call core LLM
+        # Model choice comes ONLY from config/agents.yaml via core.llm
+        llm_kwargs: Dict[str, Any] = {}
+        provider = self.provider or (os.getenv("LLM_PROVIDER") if user_id == "local" else None)
+        if provider:
+            llm_kwargs["provider"] = provider
 
         try:
             response = llm.complete(

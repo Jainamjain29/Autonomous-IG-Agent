@@ -120,17 +120,27 @@ class InstagramAdapter(PublishAdapter):
         # 2. Check per-user credentials (never falls back to .env for non-local users)
         access_token, ig_user_id = self._resolve_credentials(effective_user_id)
         if not access_token or not ig_user_id:
+            err_msg = (
+                "Connect Instagram in Accounts"
+                if effective_user_id != "local"
+                else "Missing credentials: META_ACCESS_TOKEN or IG_USER_ID not configured"
+            )
             return PublishRecord(
                 platform="instagram",
                 status="failed",
-                error="Missing credentials: META_ACCESS_TOKEN or IG_USER_ID not configured",
+                error=err_msg,
             )
 
         if not access_token.startswith("IGAA"):
+            err_msg = (
+                "Connect Instagram in Accounts"
+                if effective_user_id != "local"
+                else "META_ACCESS_TOKEN must start with 'IGAA' (Instagram Login token required)"
+            )
             return PublishRecord(
                 platform="instagram",
                 status="failed",
-                error="META_ACCESS_TOKEN must start with 'IGAA' (Instagram Login token required)",
+                error=err_msg,
             )
 
         # 3. Dry run path

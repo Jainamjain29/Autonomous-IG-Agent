@@ -37,12 +37,13 @@ def _safe_append_event(run_dir: Union[str, Path], event_type: str, data: Optiona
         pass
 
 
-def _load_video_settings() -> Dict[str, Any]:
+def _load_video_settings(user_id: str = "local") -> Dict[str, Any]:
     """Read per-user video settings from core.settings.service when available."""
+    effective_user_id = (user_id or "").strip() or "local"
     try:
         from core.settings.service import get_video_settings
 
-        settings = get_video_settings()
+        settings = get_video_settings(user_id=effective_user_id)
         return settings if isinstance(settings, dict) else {}
     except Exception:
         return {}
@@ -56,6 +57,13 @@ class VideoGenAgent(BaseAgent):
 
     def run(self, task: AgentTask) -> AgentResult:
         """Execute video generation workflow for all planned scenes."""
+        user_id = (
+            getattr(task, "user_id", None)
+            or getattr(task.spec, "user_id", None)
+            or "local"
+        )
+        user_id = str(user_id).strip() or "local"
+
         try:
             agent_dir = self.get_agent_dir(task)
             clips_dir = agent_dir / "clips"
@@ -88,7 +96,7 @@ class VideoGenAgent(BaseAgent):
             except Exception:
                 pass
 
-        video_settings = _load_video_settings()
+        video_settings = _load_video_settings(user_id=user_id)
 
         # Merge run-level video configuration dicts (extra.video > spec.video > spec_yaml.video)
         video_cfg: Dict[str, Any] = {}

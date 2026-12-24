@@ -977,7 +977,7 @@ class TestPostingAgentSuite(unittest.TestCase):
             adapter_c = InstagramAdapter(user_id="user-c", db_path=db_path)
             rec_c = adapter_c.publish(str(self.video_path), "Post from C #c")
             self.assertEqual(rec_c.status, "failed")
-            self.assertIn("Missing credentials", rec_c.error)
+            self.assertEqual(rec_c.error, "Connect Instagram in Accounts")
             self.assertEqual(recorded_calls, [])
 
     def test_posting_agent_passes_user_id_and_supports_legacy_fake_adapter(self):

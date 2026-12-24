@@ -59,36 +59,44 @@ def _redact_key(text: str, api_key: Optional[str]) -> str:
     return out
 
 
-def _resolve_gemini_api_key(explicit_key: Optional[str] = None) -> str:
-    """Resolve GEMINI_API_KEY from explicit value, AI Settings store, or environment."""
+def _resolve_gemini_api_key(
+    explicit_key: Optional[str] = None,
+    user_id: str = "local",
+) -> str:
+    """Resolve GEMINI_API_KEY from explicit value, per-user AI Settings, or (local only) env."""
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
+
+    effective_user_id = (user_id or "").strip() or "local"
 
     key: Optional[str] = None
     try:
         from core.settings.service import resolve_api_key
 
-        key = resolve_api_key("GEMINI_API_KEY")
+        key = resolve_api_key("GEMINI_API_KEY", user_id=effective_user_id)
     except Exception:
         key = None
 
-    if not key:
+    if not key and effective_user_id == "local":
         env_val = os.getenv("GEMINI_API_KEY")
         if env_val and env_val.strip():
             key = env_val.strip()
 
     if not key:
+        if effective_user_id != "local":
+            raise ValueError("Add your Gemini key in AI Settings")
         raise ValueError("GEMINI_API_KEY is missing. Configure it in AI Settings or .env")
 
     return key
 
 
-def _load_video_settings() -> Dict[str, Any]:
-    """Load effective video settings from core.settings.service when available."""
+def _load_video_settings(user_id: str = "local") -> Dict[str, Any]:
+    """Load effective video settings for user_id from core.settings.service when available."""
+    effective_user_id = (user_id or "").strip() or "local"
     try:
         from core.settings.service import get_video_settings
 
-        settings = get_video_settings()
+        settings = get_video_settings(user_id=effective_user_id)
         return settings if isinstance(settings, dict) else {}
     except Exception:
         return {}
@@ -169,9 +177,13 @@ def _parse_interaction_video(payload: Dict[str, Any]) -> Dict[str, str]:
     )
 
 
-def list_google_video_models(api_key: Optional[str] = None, timeout_s: int = 30) -> List[str]:
+def list_google_video_models(
+    api_key: Optional[str] = None,
+    timeout_s: int = 30,
+    user_id: str = "local",
+) -> List[str]:
     """Query Gemini REST API for available Gemini Omni models (supports nextPageToken)."""
-    resolved_key = _resolve_gemini_api_key(api_key)
+    resolved_key = _resolve_gemini_api_key(api_key, user_id=user_id)
     url = f"{GEMINI_API_BASE}/models"
     headers = {"x-goog-api-key": resolved_key}
 
@@ -320,6 +332,7 @@ class GoogleVideoProvider(VideoProvider):
         poll_timeout_s: float = GOOGLE_VIDEO_POLL_TIMEOUT_S,
         request_timeout_s: float = GOOGLE_VIDEO_REQUEST_TIMEOUT_S,
         retry_backoff_s: float = 1.0,
+        user_id: str = "local",
     ):
         super().__init__(
             name="google_video",
@@ -330,6 +343,7 @@ class GoogleVideoProvider(VideoProvider):
                 max_clip_s=float(GOOGLE_VIDEO_MAX_DURATION_S),
             ),
         )
+        self.user_id: str = (user_id or "").strip() or "local"
         self._explicit_model = google_video_model is not None
         self._explicit_resolution = resolution is not None
         self._explicit_cost_per_second = cost_per_second_usd is not None
@@ -553,6 +567,7 @@ class GoogleVideoProvider(VideoProvider):
         available = list_google_video_models(
             api_key=self.api_key,
             timeout_s=int(min(self.request_timeout_s, 30)),
+            user_id=self.user_id,
         )
         if not available:
             raise RuntimeError(
@@ -580,6 +595,14 @@ class GoogleVideoProvider(VideoProvider):
         """Load settings & persistent spend, enforce planned cost cap, resolve API key, and validate model."""
         _ = character
         if isinstance(run_ctx, dict):
+            raw_uid = run_ctx.get("user_id")
+            if raw_uid is not None and str(raw_uid).strip():
+                new_uid = str(raw_uid).strip()
+                if new_uid != self.user_id:
+                    self.api_key = None
+                    self.resolved_model = None
+                self.user_id = new_uid
+
             spend_target: Optional[Path] = None
             if run_ctx.get("agent_dir"):
                 spend_target = Path(run_ctx["agent_dir"]) / "spend.json"
@@ -591,7 +614,7 @@ class GoogleVideoProvider(VideoProvider):
         if isinstance(run_ctx, dict) and isinstance(run_ctx.get("video_settings"), dict):
             self.apply_settings(run_ctx["video_settings"])
         else:
-            stored_settings = _load_video_settings()
+            stored_settings = _load_video_settings(user_id=self.user_id)
             if stored_settings:
                 self.apply_settings(stored_settings)
 
@@ -613,7 +636,7 @@ class GoogleVideoProvider(VideoProvider):
                     planned_scene_ids=planned_scene_ids,
                 )
 
-        self.api_key = _resolve_gemini_api_key()
+        self.api_key = _resolve_gemini_api_key(user_id=self.user_id)
         self._resolve_model()
 
     def _check_running_cap(self, duration_s: int, scene_id: Any = None) -> float:
@@ -647,8 +670,16 @@ class GoogleVideoProvider(VideoProvider):
         target = target or {}
         scene_id = scene.get("id", 1)
 
+        raw_uid = target.get("user_id")
+        if raw_uid is not None and str(raw_uid).strip():
+            eff_uid = str(raw_uid).strip()
+            if eff_uid != self.user_id:
+                self.user_id = eff_uid
+                self.api_key = None
+                self.resolved_model = None
+
         if not self.api_key:
-            self.api_key = _resolve_gemini_api_key()
+            self.api_key = _resolve_gemini_api_key(user_id=self.user_id)
         if not self.resolved_model:
             self._resolve_model()
 
