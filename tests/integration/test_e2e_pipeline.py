@@ -673,7 +673,15 @@ class TestE2EPipeline(unittest.TestCase):
         fake_httpd = mock.MagicMock()
         fake_httpd.server_address = ("127.0.0.1", 8999)
 
+        fake_social = {
+            "platform": "instagram",
+            "account_id": fake_settings["IG_USER_ID"],
+            "access_token": fake_settings["META_ACCESS_TOKEN"],
+            "expires_at": None,
+            "source": "db",
+        }
         with mock.patch("database.get_setting", side_effect=lambda k: fake_settings.get(k)), \
+             mock.patch("agents.posting.platforms.instagram.get_social_account", return_value=fake_social), \
              mock.patch("tunnel.start_file_server", return_value=fake_httpd), \
              mock.patch("tunnel.open_tunnel", return_value="https://fake.ngrok.io"), \
              mock.patch("tunnel.url_name", return_value="final_video.mp4"), \

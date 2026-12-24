@@ -13,6 +13,9 @@ if repo_root not in sys.path:
 
 import unittest
 
+from tests.core import test_storage_ownership as _test_storage_ownership  # noqa: F401
+from tests.core import test_provider_catalog as _test_provider_catalog  # noqa: F401
+
 _CORE_TEST_DIR = Path(__file__).resolve().parent / "core"
 
 for _path in sorted(_CORE_TEST_DIR.glob("test_*.py")):

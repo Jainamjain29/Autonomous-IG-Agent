@@ -998,5 +998,148 @@ class TestCheckSceneLayoutRealChromium(unittest.TestCase):
         self.assertTrue(any("static stretch" in v for v in violations), msg=violations)
 
 
+class TestAICodeUserIdAndQuotaPropagation(unittest.TestCase):
+    def test_user_id_forwarded_to_all_complete_calls_and_quota_error_reraised(self):
+        """Prompt 4 Item 1 & 5: user_id forwarded to all 5 complete() calls; quota error re-raised immediately."""
+        from core.llm.gateway import LLMResponse
+        from core.llm.providers import LLMQuotaExhaustedError
+
+        seen_user_ids = []
+        call_step = {"n": 0}
+
+        bad_svg = '<svg viewBox="0 0 200 200"><text x="10" y="20">NO</text></svg>'
+        good_svg = '<svg viewBox="0 0 200 200"><circle cx="100" cy="100" r="40" fill="#38bdf8"/></svg>'
+        kit_no_svg = {
+            "palette": {"primary": "#38bdf8", "background": "#0f172a", "text": "#ffffff"},
+            "fonts": {"heading": "sans-serif", "body": "sans-serif"},
+        }
+        valid_html = "<html><body><script>window.renderFrame=function(t){};</script></body></html>"
+
+        def fake_complete(*args, **kwargs):
+            seen_user_ids.append(kwargs.get("user_id"))
+            call_step["n"] += 1
+            n = call_step["n"]
+            if n in (1, 2):
+                return LLMResponse(
+                    text=json.dumps(kit_no_svg),
+                    data=kit_no_svg,
+                    provider="fake",
+                    model="fake-model",
+                    tokens_in=1,
+                    tokens_out=1,
+                    cost_usd=0.0,
+                    latency_ms=1,
+                )
+            if n == 3:
+                d = {**kit_no_svg, "character_svg": bad_svg}
+                return LLMResponse(
+                    text=json.dumps(d),
+                    data=d,
+                    provider="fake",
+                    model="fake-model",
+                    tokens_in=1,
+                    tokens_out=1,
+                    cost_usd=0.0,
+                    latency_ms=1,
+                )
+            if n == 4:
+                d = {**kit_no_svg, "character_svg": good_svg}
+                return LLMResponse(
+                    text=json.dumps(d),
+                    data=d,
+                    provider="fake",
+                    model="fake-model",
+                    tokens_in=1,
+                    tokens_out=1,
+                    cost_usd=0.0,
+                    latency_ms=1,
+                )
+            return LLMResponse(
+                text=json.dumps({"html": valid_html}),
+                data={"html": valid_html},
+                provider="fake",
+                model="fake-model",
+                tokens_in=1,
+                tokens_out=1,
+                cost_usd=0.0,
+                latency_ms=1,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            # Call 1: no-character design kit
+            p1 = AICodeProvider()
+            with mock.patch("agents.video_gen.providers.ai_code.complete", side_effect=fake_complete):
+                p1.prepare({"run_dir": run_dir / "r1", "user_id": "user_42"}, CharacterModel.build(""))
+
+            # Call 2: reference-image design kit
+            ref_img = run_dir / "ref.png"
+            ref_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            p2 = AICodeProvider()
+            with mock.patch("agents.video_gen.providers.ai_code.complete", side_effect=fake_complete):
+                p2.prepare(
+                    {"run_dir": run_dir / "r2", "user_id": "user_42"},
+                    CharacterModel.build("robot", reference_image=str(ref_img)),
+                )
+
+            # Calls 3 & 4: character SVG kit + SVG validation retry
+            p3 = AICodeProvider()
+            with mock.patch("agents.video_gen.providers.ai_code.complete", side_effect=fake_complete):
+                p3.prepare(
+                    {"run_dir": run_dir / "r3", "user_id": "user_42"},
+                    CharacterModel.build("friendly robot"),
+                )
+
+            # Call 5: scene HTML generation
+            out_mp4 = run_dir / "r3" / "video_gen" / "clips" / "scene_1.mp4"
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            html_file = run_dir / "r3" / "video_gen" / "scenes" / "1.html"
+            html_file.parent.mkdir(parents=True, exist_ok=True)
+            with mock.patch("agents.video_gen.providers.ai_code.complete", side_effect=fake_complete), \
+                 mock.patch("agents.video_gen.providers.ai_code.check_scene_layout", return_value=[]), \
+                 mock.patch.object(p3, "_render_html_to_mp4", return_value=None):
+                p3._generate_html_with_retry(
+                    scene={"id": 1, "visual_prompt": "v", "narration": "n"},
+                    character=CharacterModel.build("friendly robot"),
+                    duration_s=3.0,
+                    width=1080,
+                    height=1920,
+                    html_file=html_file,
+                    out_path=out_mp4,
+                    fps=30,
+                    user_id="user_42",
+                )
+
+            self.assertEqual(seen_user_ids, ["user_42"] * 5)
+
+            # Verify LLMQuotaExhaustedError propagates directly without retrying complete()
+            quota_calls = []
+
+            def quota_complete(*args, **kwargs):
+                quota_calls.append(kwargs.get("user_id"))
+                raise LLMQuotaExhaustedError(
+                    "quota reached",
+                    retry_after_s=120.0,
+                    is_daily_quota=True,
+                    reset_at_utc="2026-12-24T12:00:00+00:00",
+                    reset_ist="24 Dec 2026, 5:30 PM IST",
+                )
+
+            with mock.patch("agents.video_gen.providers.ai_code.complete", side_effect=quota_complete):
+                with self.assertRaises(LLMQuotaExhaustedError):
+                    p3._generate_html_with_retry(
+                        scene={"id": 2, "visual_prompt": "v", "narration": "n"},
+                        character=CharacterModel.build("friendly robot"),
+                        duration_s=3.0,
+                        width=1080,
+                        height=1920,
+                        html_file=html_file,
+                        out_path=out_mp4,
+                        fps=30,
+                        user_id="user_99",
+                    )
+            self.assertEqual(quota_calls, ["user_99"])
+
+
 if __name__ == "__main__":
     unittest.main()

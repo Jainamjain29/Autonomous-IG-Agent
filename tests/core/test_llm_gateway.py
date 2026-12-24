@@ -410,16 +410,16 @@ class TestLLMGateway(unittest.TestCase):
         self.assertEqual(calls, ["gemini-3-flash-preview", "gemini-3-flash-preview"])
         mock_sleep.assert_called_once_with(12.0)
 
-        # 4. Gateway: primary hits 429 twice -> sleeps once (clamped to 60s), retries once, falls back to backup
+        # 4. Gateway: primary hits 429 with retry_after_s == 60.0 -> sleeps once (60s), retries once, falls back to backup
         calls.clear()
 
-        def primary_always_429(**kwargs):
+        def primary_always_429_60s(**kwargs):
             calls.append(kwargs["model"])
             if kwargs["model"] == "gemini-3-flash-preview":
-                raise LLMRateLimitError("rate limited", retry_after_s=999.0)
+                raise LLMRateLimitError("rate limited", retry_after_s=60.0)
             return "success on backup", 15, 25
 
-        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=primary_always_429), \
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=primary_always_429_60s), \
              mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
             resp2 = complete(
                 agent="video_gen",
@@ -458,14 +458,430 @@ class TestLLMGateway(unittest.TestCase):
         mock_sleep.assert_called_once_with(2.0)
 
     def test_agents_yaml_video_gen_models(self):
-        """Item 5: config/agents.yaml sets video_gen primary/backup models accurately."""
+        """Item 2 & 5: config/agents.yaml sets video_gen models, thinking_level=low, and max_tokens=32000."""
         import yaml
 
         cfg_path = Path(repo_root) / "config" / "agents.yaml"
         cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         vg = cfg["agents"]["video_gen"]
         self.assertEqual(vg["model"], "gemini-3-flash-preview")
+        self.assertEqual(vg["thinking_level"], "low")
+        self.assertEqual(vg["max_tokens"], 32000)
         self.assertEqual(vg["backup"]["model"], "gemini-3.5-flash")
+        self.assertEqual(vg["backup"]["thinking_level"], "low")
+        self.assertEqual(vg["backup"]["max_tokens"], 32000)
+
+    def test_daily_quota_and_long_retry_429_no_sleep_backup_and_quota_exhausted(self):
+        """Prompt 4 Item 1: Daily/long 429 skips sleep/retry, tries backup once, and raises LLMQuotaExhaustedError."""
+        from datetime import datetime, timezone
+        from unittest import mock
+        from core.llm.providers import (
+            LLMQuotaExhaustedError,
+            LLMRateLimitError,
+            format_reset_ist,
+            is_daily_quota_error,
+        )
+
+        # Detection helper checks
+        self.assertTrue(is_daily_quota_error(429, "Quota exceeded: GenerateRequestsPerDayPerProjectPerModel"))
+        self.assertTrue(is_daily_quota_error(429, "free_tier_requests limit reached"))
+        self.assertTrue(is_daily_quota_error(429, "You exceeded your daily quota for this API"))
+        self.assertTrue(is_daily_quota_error(429, "Limit reached: requests per day"))
+        self.assertTrue(is_daily_quota_error(429, "", {"error": {"code": "insufficient_quota"}}))
+        self.assertFalse(is_daily_quota_error(429, "Rate limit exceeded: requests per minute"))
+        self.assertFalse(is_daily_quota_error(500, "PerDay error on 500"))
+
+        # IST reset formatting check
+        now_utc = datetime(2026, 12, 24, 10, 45, 0, tzinfo=timezone.utc)
+        reset_utc, reset_ist = format_reset_ist(3600, now_utc=now_utc)
+        self.assertEqual(reset_utc, "2026-12-24T11:45:00+00:00")
+        self.assertEqual(reset_ist, "24 Dec 2026, 5:15 PM IST")
+
+        # 1. Primary hits daily quota -> NO sleep, NO retry primary, tries backup once -> succeeds
+        calls = []
+
+        def primary_daily_backup_ok(**kwargs):
+            calls.append(kwargs["model"])
+            if kwargs["model"] == "gemini-3-flash-preview":
+                raise LLMRateLimitError(
+                    "free_tier_requests PerDay exceeded",
+                    retry_after_s=3600.0,
+                    is_daily_quota=True,
+                    reset_at_utc="2026-12-24T11:45:00+00:00",
+                    reset_ist="24 Dec 2026, 5:15 PM IST",
+                    model="gemini-3-flash-preview",
+                )
+            return "backup worked", 5, 10
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=primary_daily_backup_ok), \
+             mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
+            resp = complete(
+                agent="video_gen",
+                messages=[{"role": "user", "content": "go"}],
+                provider="gemini",
+                model="gemini-3-flash-preview",
+                backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                db_path=self.db_path,
+            )
+        self.assertTrue(resp.backup_used)
+        self.assertEqual(calls, ["gemini-3-flash-preview", "gemini-3.5-flash"])
+        mock_sleep.assert_not_called()
+
+        # 2. Primary hits long retryDelay (>60s) AND backup hits 429 -> NO sleep, raises LLMQuotaExhaustedError
+        calls.clear()
+
+        def both_429(**kwargs):
+            calls.append(kwargs["model"])
+            if kwargs["model"] == "gemini-3-flash-preview":
+                raise LLMRateLimitError(
+                    "PerDay quota hit",
+                    retry_after_s=7200.0,
+                    is_daily_quota=True,
+                    reset_at_utc="2026-12-24T13:00:00+00:00",
+                    reset_ist="24 Dec 2026, 6:30 PM IST",
+                    model="gemini-3-flash-preview",
+                )
+            raise LLMRateLimitError(
+                "backup rate limited",
+                retry_after_s=1800.0,
+                is_daily_quota=True,
+                reset_at_utc="2026-12-24T12:00:00+00:00",
+                reset_ist="24 Dec 2026, 5:30 PM IST",
+                model="gemini-3.5-flash",
+            )
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=both_429), \
+             mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
+            with self.assertRaises(LLMQuotaExhaustedError) as qctx:
+                complete(
+                    agent="video_gen",
+                    messages=[{"role": "user", "content": "go"}],
+                    provider="gemini",
+                    model="gemini-3-flash-preview",
+                    backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                    db_path=self.db_path,
+                )
+        self.assertEqual(calls, ["gemini-3-flash-preview", "gemini-3.5-flash"])
+        mock_sleep.assert_not_called()
+        # Earliest reset time chosen
+        self.assertEqual(qctx.exception.reset_at_utc, "2026-12-24T12:00:00+00:00")
+        self.assertEqual(qctx.exception.reset_ist, "24 Dec 2026, 5:30 PM IST")
+
+        # 3. Retry delay > 60s with NO backup -> NO sleep, raises LLMQuotaExhaustedError
+        calls.clear()
+
+        def long_delay_only(**kwargs):
+            calls.append(kwargs["model"])
+            raise LLMRateLimitError("quota retry in 999s", retry_after_s=999.0)
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=long_delay_only), \
+             mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
+            with self.assertRaises(LLMQuotaExhaustedError) as qctx2:
+                complete(
+                    agent="video_gen",
+                    messages=[{"role": "user", "content": "go"}],
+                    provider="gemini",
+                    model="gemini-3-flash-preview",
+                    backup={"model": ""},
+                    db_path=self.db_path,
+                )
+        self.assertEqual(calls, ["gemini-3-flash-preview"])
+        mock_sleep.assert_not_called()
+        self.assertIsNotNone(qctx2.exception.reset_at_utc)
+        self.assertIsNotNone(qctx2.exception.reset_ist)
+
+        # Verify OpenAI-compat 429 detects insufficient_quota as daily quota
+        from core.llm.providers import _call_openai_compat_rest
+        oai_429 = mock.Mock(status_code=429, headers={})
+        oai_429.text = json.dumps({"error": {"code": "insufficient_quota", "message": "Quota exceeded"}})
+        oai_429.json.return_value = {"error": {"code": "insufficient_quota", "message": "Quota exceeded"}}
+        with mock.patch("core.llm.providers.requests.post", return_value=oai_429):
+            with self.assertRaises(LLMRateLimitError) as octx:
+                _call_openai_compat_rest(
+                    model="gpt-4o",
+                    messages=[{"role": "user", "content": "hi"}],
+                    api_key="sk-test-key",
+                )
+        self.assertTrue(octx.exception.is_daily_quota)
+        self.assertIsNotNone(octx.exception.reset_at_utc)
+        self.assertIsNotNone(octx.exception.reset_ist)
+
+    def test_gemini_thinking_level_sent_only_for_gemini_3_and_4_plus(self):
+        """Prompt 4 Item 2: thinkingConfig.thinkingLevel sent for Gemini 3/4+, omitted for Gemini 2.5."""
+        from unittest import mock
+        from core.llm.providers import _call_gemini_rest, supports_gemini_thinking_level
+
+        self.assertTrue(supports_gemini_thinking_level("gemini-3-flash-preview"))
+        self.assertTrue(supports_gemini_thinking_level("gemini-4-hydrogen"))
+        self.assertTrue(supports_gemini_thinking_level("models/gemini-3.5-flash"))
+        self.assertTrue(supports_gemini_thinking_level("gemini-helium"))
+        self.assertFalse(supports_gemini_thinking_level("gemini-2.5-flash"))
+        self.assertFalse(supports_gemini_thinking_level("gemini-2.5-flash-lite"))
+        self.assertFalse(supports_gemini_thinking_level("gemini-omni-1.2-flash"))
+
+        ok_resp = mock.Mock(status_code=200)
+        ok_resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3},
+        }
+
+        for model_name in ("gemini-3-flash-preview", "gemini-4-hydrogen"):
+            with mock.patch("core.llm.providers.requests.post", return_value=ok_resp) as mock_post:
+                _call_gemini_rest(
+                    model=model_name,
+                    messages=[{"role": "user", "content": "hi"}],
+                    api_key="test-key",
+                    thinking_level="low",
+                )
+                gen_cfg = mock_post.call_args[1]["json"]["generationConfig"]
+                self.assertEqual(gen_cfg.get("thinkingConfig"), {"thinkingLevel": "low"})
+                self.assertNotIn("thinkingBudget", gen_cfg.get("thinkingConfig", {}))
+
+        with mock.patch("core.llm.providers.requests.post", return_value=ok_resp) as mock_post:
+            _call_gemini_rest(
+                model="gemini-2.5-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-key",
+                thinking_level="low",
+            )
+            gen_cfg_25 = mock_post.call_args[1]["json"]["generationConfig"]
+            self.assertNotIn("thinkingConfig", gen_cfg_25)
+
+    def test_max_tokens_truncation_logs_tokens_and_retries_concise_without_partial_json(self):
+        """Prompt 4 Item 2: MAX_TOKENS records tokens, skips broken JSON repair, retries ONCE from original prompt."""
+        from unittest import mock
+        from core.llm.providers import LLMTruncatedError, _call_gemini_rest
+
+        # 1. Direct _call_gemini_rest raises LLMTruncatedError with thoughtsTokenCount included
+        trunc_resp = mock.Mock(status_code=200)
+        trunc_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {"parts": [{"text": '{"html": "<div>BROKEN_PARTIAL_JSON'}]},
+                    "finishReason": "MAX_TOKENS",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 400,
+                "thoughtsTokenCount": 200,
+            },
+        }
+        with mock.patch("core.llm.providers.requests.post", return_value=trunc_resp):
+            with self.assertRaises(LLMTruncatedError) as tctx:
+                _call_gemini_rest(
+                    model="gemini-3-flash-preview",
+                    messages=[{"role": "user", "content": "make html"}],
+                    api_key="test-key",
+                )
+        self.assertEqual(tctx.exception.tokens_in, 100)
+        self.assertEqual(tctx.exception.tokens_out, 600)
+
+        # 2. Gateway records truncated attempt tokens, does NOT send partial JSON, retries once concisely
+        recorded_calls = []
+
+        def fake_exec(**kwargs):
+            recorded_calls.append(kwargs)
+            if len(recorded_calls) == 1:
+                raise LLMTruncatedError(
+                    "MAX_TOKENS",
+                    tokens_in=111,
+                    tokens_out=555,
+                    model="gemini-3-flash-preview",
+                    partial_text='{"html": "BROKEN_PARTIAL_SHOULD_NOT_APPEAR"}',
+                )
+            return json.dumps({"html": "<div>ok</div>"}), 120, 80
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=fake_exec):
+            resp = complete(
+                agent="video_gen",
+                messages=[{"role": "user", "content": "Build scene 1"}],
+                json_schema={"type": "object", "required": ["html"]},
+                provider="gemini",
+                model="gemini-3-flash-preview",
+                thinking_level="low",
+                backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                db_path=self.db_path,
+            )
+
+        self.assertEqual(len(recorded_calls), 2)
+        self.assertEqual(recorded_calls[0]["thinking_level"], "low")
+        retry_msgs_str = json.dumps(recorded_calls[1]["messages"])
+        self.assertIn("Build scene 1", retry_msgs_str)
+        self.assertIn("concise", retry_msgs_str.lower())
+        self.assertNotIn("BROKEN_PARTIAL_SHOULD_NOT_APPEAR", retry_msgs_str)
+        self.assertEqual(resp.data, {"html": "<div>ok</div>"})
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT tokens_in, tokens_out, success, error FROM llm_calls ORDER BY id"
+            ).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0][0], 111)
+            self.assertEqual(rows[0][1], 555)
+            self.assertEqual(rows[0][2], 0)
+            self.assertEqual(rows[1][0], 120)
+            self.assertEqual(rows[1][1], 80)
+            self.assertEqual(rows[1][2], 1)
+        finally:
+            conn.close()
+
+        # 3. If retry is ALSO truncated, both attempts logged and LLMError raised without repair
+        db2 = Path(self.tmp_dir.name) / "test_trunc_fail.db"
+        trunc_calls = 0
+
+        def always_trunc(**kwargs):
+            nonlocal trunc_calls
+            trunc_calls += 1
+            raise LLMTruncatedError(
+                "MAX_TOKENS",
+                tokens_in=50 * trunc_calls,
+                tokens_out=300 * trunc_calls,
+                model="gemini-3-flash-preview",
+                partial_text="BROKEN",
+            )
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=always_trunc):
+            with self.assertRaises(LLMError) as err_ctx:
+                complete(
+                    agent="video_gen",
+                    messages=[{"role": "user", "content": "Build scene 2"}],
+                    json_schema={"type": "object", "required": ["html"]},
+                    provider="gemini",
+                    model="gemini-3-flash-preview",
+                    backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                    db_path=db2,
+                )
+        self.assertEqual(trunc_calls, 2)
+        self.assertIn("truncated", str(err_ctx.exception).lower())
+        conn2 = sqlite3.connect(db2)
+        try:
+            rows2 = conn2.execute(
+                "SELECT tokens_in, tokens_out, success FROM llm_calls ORDER BY id"
+            ).fetchall()
+            self.assertEqual(rows2, [(50, 300, 0), (100, 600, 0)])
+        finally:
+            conn2.close()
+
+    def test_provider_quirks_openai_reasoning_and_anthropic_claude(self):
+        """Prompt 4 Item 3: o3-mini/gpt-5 token/temp quirks, Anthropic native API, openai_compat backward compat."""
+        from unittest import mock
+        from core.llm.providers import LLMTruncatedError, execute_provider_call
+
+        oai_ok = mock.Mock(status_code=200)
+        oai_ok.json.return_value = {
+            "choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+        }
+
+        # o3-mini: max_completion_tokens + NO temperature
+        with mock.patch("core.llm.providers.requests.post", return_value=oai_ok) as mock_post:
+            execute_provider_call(
+                provider="openai",
+                model="o3-mini",
+                agent="content",
+                messages=[{"role": "user", "content": "hi"}],
+                temperature=0.7,
+                max_tokens=1024,
+                expect_json=True,
+                api_key="sk-test",
+            )
+            payload = mock_post.call_args[1]["json"]
+            self.assertEqual(payload.get("max_completion_tokens"), 1024)
+            self.assertNotIn("max_tokens", payload)
+            self.assertNotIn("temperature", payload)
+            self.assertEqual(payload.get("response_format"), {"type": "json_object"})
+
+        # gpt-5: max_completion_tokens
+        with mock.patch("core.llm.providers.requests.post", return_value=oai_ok) as mock_post:
+            execute_provider_call(
+                provider="openai_compat",
+                model="gpt-5",
+                agent="content",
+                messages=[{"role": "user", "content": "hi"}],
+                temperature=0.5,
+                max_tokens=2048,
+                api_key="sk-test",
+            )
+            payload = mock_post.call_args[1]["json"]
+            self.assertEqual(payload.get("max_completion_tokens"), 2048)
+            self.assertNotIn("max_tokens", payload)
+            self.assertEqual(payload.get("temperature"), 0.5)
+
+        # Standard openai_compat model: max_tokens + temperature + Bearer auth
+        with mock.patch("core.llm.providers.requests.post", return_value=oai_ok) as mock_post:
+            execute_provider_call(
+                provider="openai_compat",
+                model="gpt-4o-mini",
+                agent="content",
+                messages=[{"role": "user", "content": "hi"}],
+                temperature=0.4,
+                max_tokens=512,
+                base_url="https://api.openai.com/v1",
+                api_key="sk-std",
+            )
+            payload = mock_post.call_args[1]["json"]
+            headers = mock_post.call_args[1]["headers"]
+            self.assertEqual(payload.get("max_tokens"), 512)
+            self.assertNotIn("max_completion_tokens", payload)
+            self.assertEqual(payload.get("temperature"), 0.4)
+            self.assertEqual(headers.get("Authorization"), "Bearer sk-std")
+
+        # Anthropic native via provider='anthropic' AND legacy openai_compat pointing at api.anthropic.com
+        anth_ok = mock.Mock(status_code=200)
+        anth_ok.json.return_value = {
+            "content": [{"type": "text", "text": "hello from claude"}],
+            "usage": {"input_tokens": 33, "output_tokens": 44},
+            "stop_reason": "end_turn",
+        }
+        for prov, base_url in (
+            ("anthropic", None),
+            ("openai_compat", "https://api.anthropic.com/v1/"),
+        ):
+            with mock.patch("core.llm.providers.requests.post", return_value=anth_ok) as mock_post:
+                text, t_in, t_out = execute_provider_call(
+                    provider=prov,
+                    model="claude-sonnet-4",
+                    agent="video_gen",
+                    messages=[
+                        {"role": "system", "content": "SYS RULE"},
+                        {"role": "user", "content": "make video"},
+                    ],
+                    expect_json=True,
+                    base_url=base_url,
+                    api_key="sk-ant-test",
+                )
+            self.assertEqual((text, t_in, t_out), ("hello from claude", 33, 44))
+            url = mock_post.call_args[0][0]
+            headers = mock_post.call_args[1]["headers"]
+            payload = mock_post.call_args[1]["json"]
+            self.assertTrue(url.endswith("/v1/messages"))
+            self.assertEqual(headers.get("x-api-key"), "sk-ant-test")
+            self.assertEqual(headers.get("anthropic-version"), "2023-06-01")
+            self.assertNotIn("Authorization", headers)
+            self.assertEqual(payload.get("system"), "SYS RULE")
+            self.assertNotIn("response_format", payload)
+            self.assertEqual(payload.get("messages"), [{"role": "user", "content": "make video"}])
+            self.assertGreater(payload.get("max_tokens", 0), 0)
+
+        # Anthropic stop_reason == "max_tokens" raises LLMTruncatedError
+        anth_trunc = mock.Mock(status_code=200)
+        anth_trunc.json.return_value = {
+            "content": [{"type": "text", "text": "partial"}],
+            "usage": {"input_tokens": 11, "output_tokens": 22},
+            "stop_reason": "max_tokens",
+        }
+        with mock.patch("core.llm.providers.requests.post", return_value=anth_trunc):
+            with self.assertRaises(LLMTruncatedError) as actx:
+                execute_provider_call(
+                    provider="claude",
+                    model="claude-sonnet-4",
+                    agent="video_gen",
+                    messages=[{"role": "user", "content": "go"}],
+                    api_key="sk-ant-test",
+                )
+        self.assertEqual((actx.exception.tokens_in, actx.exception.tokens_out), (11, 22))
 
 
 if __name__ == "__main__":

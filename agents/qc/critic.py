@@ -43,6 +43,7 @@ def run_advisory_critic(
     *,
     enabled_override: Optional[bool] = None,
     run_id: Optional[str] = None,
+    user_id: str = "local",
 ) -> Dict[str, Any]:
     """Execute optional advisory critique via core.llm.complete.
     
@@ -100,6 +101,7 @@ def run_advisory_critic(
             messages=messages,
             json_schema=CRITIC_SCHEMA,
             run_id=run_id,
+            user_id=user_id,
         )
 
         data = resp.data if isinstance(resp.data, dict) else {}

@@ -80,8 +80,12 @@ def is_pid_alive(pid: Optional[int]) -> bool:
 
 
 def detect_interrupted(run_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Return run_data copy marked INTERRUPTED if RUNNING with a dead worker PID."""
-    if run_data.get("status") != "RUNNING":
+    """Return run_data copy marked INTERRUPTED if RUNNING with a dead worker PID.
+
+    Non-RUNNING states including WAITING_FOR_QUOTA and PUBLISHING are preserved.
+    """
+    status = run_data.get("status")
+    if status == "WAITING_FOR_QUOTA" or status != "RUNNING":
         return run_data
     worker_pid = run_data.get("worker_pid")
     if worker_pid is not None and not is_pid_alive(worker_pid):
@@ -90,6 +94,21 @@ def detect_interrupted(run_data: Dict[str, Any]) -> Dict[str, Any]:
         result["interrupted_reason"] = f"Worker process (PID {worker_pid}) is no longer running."
         return result
     return run_data
+
+
+def assert_run_owner(run_data: Dict[str, Any], user_id: Optional[str]) -> str:
+    """Verify run_data is owned by user_id when user_id is specified.
+
+    Missing or empty user_id on legacy runs is treated as 'local'.
+    Raises PermissionError on mismatch. Returns normalized owner user_id.
+    """
+    owner = (run_data.get("user_id") or "").strip() or "local"
+    if user_id is not None and owner != user_id:
+        run_id = run_data.get("run_id", "<unknown>")
+        raise PermissionError(
+            f"Access denied: run '{run_id}' does not belong to user '{user_id}'."
+        )
+    return owner
 
 
 class RunLock:
@@ -240,140 +259,66 @@ def create_run(spec: RunSpec, base_dir: Optional[Union[str, Path]] = None) -> st
 
     Returns the created run_id. Initial status is CREATED until execute_run() starts.
     """
-    ts_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    short_uid = uuid.uuid4().hex[:6]
-    run_id = f"run_{ts_str}_{short_uid}"
+    from core.storage import get_storage
 
-    run_dir = get_run_dir(run_id, base_dir=base_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. spec.yaml
-    spec_path = run_dir / "spec.yaml"
-    with open(spec_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(spec.to_dict(), f, sort_keys=False)
-
-    # 2. run.json (atomic write)
-    now = _now_iso()
-    run_meta = {
-        "run_id": run_id,
-        "status": "CREATED",
-        "created_at": now,
-        "updated_at": now,
-        "worker_pid": None,
-        "worker_started_at": None,
-        "heartbeat_at": None,
-        "spec": spec.to_dict(),
-        "stages": {stage: {"status": "pending"} for stage in DEFAULT_STAGES},
-    }
-    save_run(run_dir, run_meta)
-
-    # 3. events.jsonl
-    events_path = run_dir / "events.jsonl"
-    events_path.touch()
-
-    append_event(run_dir, "run_created", {"spec": spec.to_dict()})
-
-    return run_id
+    return get_storage(base_dir=base_dir).create_run(spec, base_dir=base_dir)
 
 
 def append_event(
     run_dir: Union[str, Path], event_type: str, data: Optional[Dict[str, Any]] = None
 ) -> None:
     """Append a structured event line to events.jsonl."""
-    events_path = Path(run_dir) / "events.jsonl"
-    record = {
-        "ts": _now_iso(),
-        "event": event_type,
-        "data": data or {},
-    }
-    with open(events_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    from core.storage import get_storage
+
+    get_storage().append_event(run_dir, event_type, data=data)
 
 
 def load_run(
     run_id_or_dir: Union[str, Path],
     base_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Load and return run.json."""
-    path = Path(run_id_or_dir)
-    if not path.is_dir():
-        path = get_run_dir(str(run_id_or_dir), base_dir=base_dir)
-    run_json_path = path / "run.json"
-    if not run_json_path.exists():
-        raise FileNotFoundError(f"Run metadata not found at {run_json_path}")
-    with open(run_json_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    """Load and return run.json, defaulting missing user_id to 'local'."""
+    from core.storage import get_storage
+
+    return get_storage(base_dir=base_dir).load_run(run_id_or_dir, base_dir=base_dir)
 
 
 def save_run(run_dir: Union[str, Path], run_data: Dict[str, Any]) -> None:
     """Atomically persist run_data to run.json (temp file + os.replace)."""
-    target_dir = Path(run_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    run_data["updated_at"] = _now_iso()
-    run_json_path = target_dir / "run.json"
+    from core.storage import get_storage
 
-    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix="run_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(run_data, f, indent=2)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_name, run_json_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    get_storage().save_run(run_dir, run_data)
 
 
 def record_worker_start(run_dir: Union[str, Path], pid: Optional[int] = None) -> None:
     """Record active worker PID and initial heartbeat in run.json."""
-    data = load_run(run_dir)
-    now = _now_iso()
-    data["worker_pid"] = os.getpid() if pid is None else pid
-    data["worker_started_at"] = now
-    data["heartbeat_at"] = now
-    save_run(run_dir, data)
+    from core.storage import get_storage
+
+    get_storage().record_worker_start(run_dir, pid=pid)
 
 
 def record_worker_heartbeat(run_dir: Union[str, Path]) -> None:
     """Update heartbeat timestamp in run.json."""
-    data = load_run(run_dir)
-    data["heartbeat_at"] = _now_iso()
-    save_run(run_dir, data)
+    from core.storage import get_storage
+
+    get_storage().record_worker_heartbeat(run_dir)
 
 
 def clear_worker(run_dir: Union[str, Path]) -> None:
     """Clear worker PID metadata once execution exits cleanly."""
-    data = load_run(run_dir)
-    data["worker_pid"] = None
-    data["heartbeat_at"] = _now_iso()
-    save_run(run_dir, data)
+    from core.storage import get_storage
+
+    get_storage().clear_worker(run_dir)
 
 
-def list_runs(base_dir: Optional[Union[str, Path]] = None) -> List[Dict[str, Any]]:
-    """List all runs under base_dir sorted newest-first, with INTERRUPTED detection."""
-    root = _resolve_base_dir(base_dir)
-    if not root.exists():
-        return []
-    runs: List[Dict[str, Any]] = []
-    for entry in root.iterdir():
-        if not entry.is_dir():
-            continue
-        run_json = entry / "run.json"
-        if not run_json.exists():
-            continue
-        try:
-            data = load_run(entry)
-            runs.append(detect_interrupted(data))
-        except Exception:
-            continue
-    runs.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-    return runs
+def list_runs(
+    base_dir: Optional[Union[str, Path]] = None,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """List runs under base_dir sorted newest-first, with INTERRUPTED detection."""
+    from core.storage import get_storage
+
+    return get_storage(base_dir=base_dir).list_runs(base_dir=base_dir, user_id=user_id)
 
 
 def update_stage_status(
@@ -385,25 +330,13 @@ def update_stage_status(
     outputs: Optional[Dict[str, str]] = None,
 ) -> None:
     """Update status of a specific stage inside run.json and record an event."""
-    data = load_run(run_dir)
-    stages = data.setdefault("stages", {})
-    stage_entry = stages.setdefault(stage, {})
-    stage_entry["status"] = status
-    if summary:
-        stage_entry["summary"] = summary
-    if error is not None:
-        if error:
-            stage_entry["error"] = error
-        else:
-            stage_entry.pop("error", None)
-    if outputs:
-        stage_entry["outputs"] = outputs
-    stage_entry["updated_at"] = _now_iso()
-    data["heartbeat_at"] = _now_iso()
-    save_run(run_dir, data)
+    from core.storage import get_storage
 
-    append_event(
+    get_storage().update_stage_status(
         run_dir,
-        f"stage_{stage}_{status}",
-        {"stage": stage, "status": status, "summary": summary, "error": error},
+        stage,
+        status,
+        summary=summary,
+        error=error,
+        outputs=outputs,
     )

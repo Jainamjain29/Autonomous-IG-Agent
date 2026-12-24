@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Optional, Union
 
 import requests
 
@@ -13,9 +16,23 @@ import tunnel
 from tunnel import TunnelError
 from agents.posting.lock import map_ngrok_error
 from core.platforms.base import PublishAdapter, PublishRecord
+from core.settings.service import get_social_account
 
 
 _UNCERTAIN_PUBLISH_PREFIX = "Instagram media_publish outcome uncertain — check Instagram first"
+_IG_CREDENTIALS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _scoped_ig_credentials(access_token: str, ig_user_id: str):
+    """Temporarily patch ig_service.get_credentials without modifying ig_service.py."""
+    with _IG_CREDENTIALS_LOCK:
+        orig_get_credentials = ig_service.get_credentials
+        ig_service.get_credentials = lambda: (access_token, ig_user_id)
+        try:
+            yield
+        finally:
+            ig_service.get_credentials = orig_get_credentials
 
 
 def _is_uncertain_publish_error(err: IGPublishError) -> bool:
@@ -35,21 +52,55 @@ def _is_uncertain_publish_error(err: IGPublishError) -> bool:
 
 class InstagramAdapter(PublishAdapter):
     """Publishes Reels to Instagram using ngrok video tunnel and Instagram Graph API.
-    
+
     Always forces the ngrok + video_url path (publish_reel), completely ignoring any
     PUBLISH_MODE setting in .env or database settings, as resumable upload is not
     supported by Meta on Instagram Login tokens.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        user_id: str = "local",
+        db_path: Optional[Union[str, Path]] = None,
+        access_token: Optional[str] = None,
+        ig_user_id: Optional[str] = None,
+        expires_at: Optional[str] = None,
+    ):
         super().__init__(platform="instagram")
+        self.user_id = (user_id or "").strip() or "local"
+        self.db_path = db_path
+        self._explicit_access_token = access_token
+        self._explicit_ig_user_id = ig_user_id
+        self._explicit_expires_at = expires_at
 
-    def publish(self, video_path: str, text: str, dry_run: bool = False) -> PublishRecord:
+    def _resolve_credentials(self, effective_user_id: str) -> tuple[Optional[str], Optional[str]]:
+        if self._explicit_access_token is not None or self._explicit_ig_user_id is not None:
+            return self._explicit_access_token, self._explicit_ig_user_id
+
+        acct = get_social_account(
+            "instagram",
+            user_id=effective_user_id,
+            db_path=self.db_path,
+        )
+        if not acct:
+            return None, None
+        return acct.get("access_token"), acct.get("account_id")
+
+    def publish(
+        self,
+        video_path: str,
+        text: str,
+        dry_run: bool = False,
+        user_id: Optional[str] = None,
+    ) -> PublishRecord:
         """Publish video to Instagram Reels.
-        
+
         Enforces character and hashtag limits prior to network calls.
         In dry_run mode, validates configuration without making network or tunnel calls.
         """
+        effective_user_id = (user_id if user_id is not None else self.user_id) or "local"
+
         # 1. Validation before network
         if len(text) > 2200:
             return PublishRecord(
@@ -66,9 +117,8 @@ class InstagramAdapter(PublishAdapter):
                 error=f"Caption exceeds hashtag limit ({len(hashtags)} > 30)",
             )
 
-        # 2. Check credentials
-        access_token = db.get_setting("META_ACCESS_TOKEN")
-        ig_user_id = db.get_setting("IG_USER_ID")
+        # 2. Check per-user credentials (never falls back to .env for non-local users)
+        access_token, ig_user_id = self._resolve_credentials(effective_user_id)
         if not access_token or not ig_user_id:
             return PublishRecord(
                 platform="instagram",
@@ -112,7 +162,8 @@ class InstagramAdapter(PublishAdapter):
             tunnel.check_public_url(video_url)
 
             try:
-                media_id = ig_service.publish_reel(video_url=video_url, caption=text, publish=True)
+                with _scoped_ig_credentials(access_token, ig_user_id):
+                    media_id = ig_service.publish_reel(video_url=video_url, caption=text, publish=True)
             except (requests.Timeout, requests.ConnectionError) as e:
                 step = getattr(e, "step", None)
                 if step in ("container", "upload", "poll", "setup"):

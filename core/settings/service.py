@@ -53,6 +53,8 @@ _VIDEO_ENGINE_FIELDS: Set[str] = {
     "google_video_cost_cap_usd",
 }
 
+VALID_THINKING_LEVELS: Set[str] = {"minimal", "low", "medium", "high", "xhigh"}
+
 NON_SECRET_FIELDS: Set[str] = {
     "provider",
     "model",
@@ -61,6 +63,7 @@ NON_SECRET_FIELDS: Set[str] = {
     "temperature",
     "timeout_s",
     "max_tokens",
+    "thinking_level",
     "video_engine",
     "google_video_model",
     "google_video_resolution",
@@ -139,21 +142,28 @@ def resolve_api_key(
     user_id: str = "local",
     db_path: Optional[Union[str, Path]] = None,
 ) -> Optional[str]:
-    """Resolve an API key's plaintext value (saved encrypted key takes precedence over .env)."""
-    # 1. Check encrypted database store
+    """Resolve an API key's plaintext value.
+
+    Checks the requested user_id's encrypted DB record first.
+    Falls back to .env / environment variables ONLY when user_id == "local".
+    For any other user_id, returns None if no key is saved for that user.
+    """
+    # 1. Check encrypted database store for this specific user
     record = store.get_api_key_record(key_name, user_id, db_path)
     if record is not None:
         try:
             return crypto.decrypt(record["ciphertext"])
         except Exception:
-            pass
+            if user_id != "local":
+                return None
 
-    # 2. Check environment variable (.env)
-    from core.env import load_project_env
-    load_project_env()
-    env_val = os.getenv(key_name)
-    if env_val and env_val.strip():
-        return env_val.strip()
+    # 2. Fall back to environment variable (.env) ONLY for local single-user mode
+    if user_id == "local":
+        from core.env import load_project_env
+        load_project_env()
+        env_val = os.getenv(key_name)
+        if env_val and env_val.strip():
+            return env_val.strip()
 
     return None
 
@@ -163,18 +173,22 @@ def get_api_key_status(
     user_id: str = "local",
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Return the status ('saved', 'env', 'missing') and last4 digits of an API key."""
+    """Return the status ('saved', 'env', 'missing') and last4 digits of an API key.
+
+    source/status 'env' is ONLY possible when user_id == "local".
+    """
     record = store.get_api_key_record(key_name, user_id, db_path)
     if record is not None:
         return {"status": "saved", "last4": record["last4"], "updated_at": record["updated_at"]}
 
-    from core.env import load_project_env
-    load_project_env()
-    env_val = os.getenv(key_name)
-    if env_val and env_val.strip():
-        stripped = env_val.strip()
-        last4 = stripped[-4:] if len(stripped) >= 4 else stripped
-        return {"status": "env", "last4": last4, "updated_at": None}
+    if user_id == "local":
+        from core.env import load_project_env
+        load_project_env()
+        env_val = os.getenv(key_name)
+        if env_val and env_val.strip():
+            stripped = env_val.strip()
+            last4 = stripped[-4:] if len(stripped) >= 4 else stripped
+            return {"status": "env", "last4": last4, "updated_at": None}
 
     return {"status": "missing", "last4": None, "updated_at": None}
 
@@ -224,6 +238,15 @@ def _validate_tier_config(tier_name: str, cfg: Dict[str, Any]) -> Dict[str, Any]
             clean["max_tokens"] = max_tok
         except Exception:
             raise ValueError(f"{tier_name} max_tokens must be an integer between 1 and 128000")
+
+    if "thinking_level" in cfg and cfg["thinking_level"] is not None:
+        raw_level = str(cfg["thinking_level"]).strip().lower()
+        if raw_level:
+            if raw_level not in VALID_THINKING_LEVELS:
+                raise ValueError(
+                    f"{tier_name} thinking_level must be one of {sorted(VALID_THINKING_LEVELS)}, got '{cfg['thinking_level']}'"
+                )
+            clean["thinking_level"] = raw_level
 
     if "api_key_env" in cfg and cfg["api_key_env"]:
         clean["api_key_env"] = str(cfg["api_key_env"]).strip()
@@ -464,18 +487,200 @@ def _redact_secrets(text: str, user_id: str = "local", db_path: Optional[Union[s
     redacted = re.sub(r"AIzaSy[A-Za-z0-9_-]{33}", "***REDACTED***", redacted)
     redacted = re.sub(r"sk-[A-Za-z0-9_-]{20,}", "***REDACTED***", redacted)
 
-    # Check active keys from store and env
+    # Check active keys from store for this user
     for k_rec in store.list_api_keys(user_id, db_path):
         val = resolve_api_key(k_rec["key_name"], user_id, db_path)
         if val and len(val) >= 8 and val in redacted:
             redacted = redacted.replace(val, "***REDACTED***")
 
-    for env_k, env_v in os.environ.items():
-        if ("KEY" in env_k or "TOKEN" in env_k or "SECRET" in env_k) and len(env_v) >= 8:
-            if env_v in redacted:
-                redacted = redacted.replace(env_v, "***REDACTED***")
+    # Include server env secrets only for the local single-user context
+    if user_id == "local":
+        for env_k, env_v in os.environ.items():
+            if ("KEY" in env_k or "TOKEN" in env_k or "SECRET" in env_k) and len(env_v) >= 8:
+                if env_v in redacted:
+                    redacted = redacted.replace(env_v, "***REDACTED***")
 
     return redacted
+
+
+# ----------------------------------------------------------------------
+# Social Accounts (encrypted per user)
+# ----------------------------------------------------------------------
+def _normalize_platform(platform: str) -> str:
+    clean = (platform or "").strip().lower() if isinstance(platform, str) else ""
+    if not clean:
+        raise ValueError("Platform name cannot be empty")
+    return clean
+
+
+def _token_last4(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    stripped = token.strip()
+    if not stripped:
+        return None
+    return stripped[-4:] if len(stripped) >= 4 else stripped
+
+
+def set_social_account(
+    platform: str,
+    account_id: str,
+    access_token: str,
+    expires_at: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    user_id: str = "local",
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Encrypt and save social account credentials for a user and platform."""
+    plat = _normalize_platform(platform)
+    acct_id = (account_id or "").strip() if isinstance(account_id, str) else ""
+    token = (access_token or "").strip() if isinstance(access_token, str) else ""
+    if not acct_id:
+        raise ValueError("account_id cannot be empty")
+    if not token:
+        raise ValueError("access_token cannot be empty")
+
+    encrypted_token = crypto.encrypt(token)
+    store.save_social_account(
+        platform=plat,
+        user_id=user_id,
+        account_id=acct_id,
+        encrypted_token=encrypted_token,
+        expires_at=expires_at.strip() if isinstance(expires_at, str) and expires_at.strip() else None,
+        metadata=metadata,
+        db_path=db_path,
+    )
+    return get_social_account_status(plat, user_id=user_id, db_path=db_path)
+
+
+def get_social_account(
+    platform: str,
+    user_id: str = "local",
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Retrieve decrypted social account credentials for a user and platform.
+
+    Falls back to .env (META_ACCESS_TOKEN, IG_USER_ID, META_TOKEN_EXPIRES_AT)
+    ONLY when user_id == "local" and platform == "instagram".
+    For any other user_id, returns None if not saved for that user.
+    """
+    plat = _normalize_platform(platform)
+    record = store.get_social_account_record(plat, user_id, db_path=db_path)
+    if record is not None:
+        try:
+            decrypted = crypto.decrypt(record["encrypted_token"])
+        except Exception:
+            if user_id != "local":
+                return None
+            decrypted = None
+        if decrypted is not None:
+            return {
+                "platform": plat,
+                "account_id": record["account_id"],
+                "access_token": decrypted,
+                "expires_at": record.get("expires_at"),
+                "metadata": record.get("metadata") or {},
+                "source": "saved",
+                "updated_at": record.get("updated_at"),
+            }
+
+    if user_id == "local" and plat == "instagram":
+        from core.env import load_project_env
+        load_project_env()
+        token = (os.getenv("META_ACCESS_TOKEN") or "").strip()
+        ig_user_id = (os.getenv("IG_USER_ID") or "").strip()
+        expires_at = (os.getenv("META_TOKEN_EXPIRES_AT") or "").strip() or None
+        if token and ig_user_id:
+            return {
+                "platform": "instagram",
+                "account_id": ig_user_id,
+                "access_token": token,
+                "expires_at": expires_at,
+                "metadata": {},
+                "source": "env",
+                "updated_at": None,
+            }
+
+    return None
+
+
+def get_social_account_status(
+    platform: str,
+    user_id: str = "local",
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Return masked status metadata for a social account (never returns plaintext token)."""
+    plat = _normalize_platform(platform)
+    record = store.get_social_account_record(plat, user_id, db_path=db_path)
+    if record is not None:
+        last4: Optional[str] = None
+        configured = True
+        try:
+            decrypted = crypto.decrypt(record["encrypted_token"])
+            last4 = _token_last4(decrypted)
+        except Exception:
+            configured = False
+        return {
+            "platform": plat,
+            "configured": configured,
+            "account_id": record["account_id"],
+            "expires_at": record.get("expires_at"),
+            "last4": last4,
+            "source": "saved",
+            "updated_at": record.get("updated_at"),
+            "metadata": record.get("metadata") or {},
+        }
+
+    if user_id == "local" and plat == "instagram":
+        from core.env import load_project_env
+        load_project_env()
+        token = (os.getenv("META_ACCESS_TOKEN") or "").strip()
+        ig_user_id = (os.getenv("IG_USER_ID") or "").strip()
+        expires_at = (os.getenv("META_TOKEN_EXPIRES_AT") or "").strip() or None
+        if token and ig_user_id:
+            return {
+                "platform": "instagram",
+                "configured": True,
+                "account_id": ig_user_id,
+                "expires_at": expires_at,
+                "last4": _token_last4(token),
+                "source": "env",
+                "updated_at": None,
+                "metadata": {},
+            }
+
+    return {
+        "platform": plat,
+        "configured": False,
+        "account_id": None,
+        "expires_at": None,
+        "last4": None,
+        "source": "missing",
+        "updated_at": None,
+        "metadata": {},
+    }
+
+
+def delete_social_account(
+    platform: str,
+    user_id: str = "local",
+    db_path: Optional[Union[str, Path]] = None,
+) -> bool:
+    """Delete a user's saved social account record for a platform."""
+    plat = _normalize_platform(platform)
+    return store.delete_social_account(plat, user_id, db_path=db_path)
+
+
+def list_social_accounts(
+    user_id: str = "local",
+    db_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """List masked social account statuses for a user (never returns plaintext tokens)."""
+    records = store.list_social_accounts(user_id, db_path=db_path)
+    return [
+        get_social_account_status(rec["platform"], user_id=user_id, db_path=db_path)
+        for rec in records
+    ]
 
 
 def test_connection(
@@ -557,49 +762,28 @@ def last_calls(
     db_path: Optional[Union[str, Path]] = None,
 ) -> List[Dict[str, Any]]:
     """Retrieve the most recent LLM execution records for an agent with IST 12-hour timestamps."""
-    import sqlite3
-    from core.llm.db import get_core_db_path
+    from core.llm.db import list_llm_calls
 
-    path = get_core_db_path(db_path)
-    if not path.exists():
-        return []
-
-    conn = sqlite3.connect(path, timeout=10.0)
+    rows = list_llm_calls(user_id=user_id, agent=agent, limit=limit, db_path=db_path)
     ist_tz = timezone(timedelta(hours=5, minutes=30))
+    results = []
+    for row in rows:
+        ts_str = row["ts"]
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            ist_dt = dt.astimezone(ist_tz)
+            formatted_ts = ist_dt.strftime("%d %b %Y, %I:%M:%S %p")
+        except Exception:
+            formatted_ts = ts_str
 
-    try:
-        cursor = conn.execute(
-            """
-            SELECT ts, provider, model, backup_used, success, latency_ms, cost_usd, error
-            FROM llm_calls
-            WHERE agent = ? AND (user_id = ? OR user_id IS NULL)
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (agent, user_id, limit),
-        )
-
-        rows = cursor.fetchall()
-        results = []
-        for ts_str, provider, model, backup_used, success, latency_ms, cost_usd, error in rows:
-            # Parse timestamp to IST 12-hour
-            try:
-                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                ist_dt = dt.astimezone(ist_tz)
-                formatted_ts = ist_dt.strftime("%d %b %Y, %I:%M:%S %p")
-            except Exception:
-                formatted_ts = ts_str
-
-            results.append({
-                "ts": formatted_ts,
-                "provider": provider,
-                "model": model,
-                "tier": "backup" if backup_used else "primary",
-                "success": bool(success),
-                "latency_ms": latency_ms,
-                "cost_usd": cost_usd,
-                "error": error,
-            })
-        return results
-    finally:
-        conn.close()
+        results.append({
+            "ts": formatted_ts,
+            "provider": row["provider"],
+            "model": row["model"],
+            "tier": "backup" if row["backup_used"] else "primary",
+            "success": bool(row["success"]),
+            "latency_ms": row["latency_ms"],
+            "cost_usd": row["cost_usd"],
+            "error": row["error"],
+        })
+    return results

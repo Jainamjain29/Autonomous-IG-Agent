@@ -244,7 +244,7 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 7. IG success writes post id + permalink
     # -------------------------------------------------------------
-    @mock.patch("agents.posting.platforms.instagram.db.get_setting")
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.tunnel.stop")
     @mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url")
     @mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4")
@@ -254,13 +254,15 @@ class TestPostingAgentSuite(unittest.TestCase):
     @mock.patch("agents.posting.platforms.instagram.ig_service._request", return_value={"permalink": "https://www.instagram.com/reel/Cxxxxxx/"})
     @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", return_value="17999888777")
     def test_ig_success_writes_post_id_and_permalink(
-        self, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_db
+        self, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_acct
     ):
-        mock_db.side_effect = lambda k: {
-            "META_ACCESS_TOKEN": "IGAA_test_token_123",
-            "IG_USER_ID": "17841440000",
-            "NGROK_AUTHTOKEN": "test_ngrok",
-        }.get(k)
+        mock_acct.return_value = {
+            "platform": "instagram",
+            "account_id": "17841440000",
+            "access_token": "IGAA_test_token_123",
+            "expires_at": None,
+            "source": "saved",
+        }
 
         fake_httpd = mock.Mock()
         fake_httpd.server_address = ("127.0.0.1", 8080)
@@ -278,7 +280,7 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 8. Permalink failure: status stays "published" with permalink null and note in error
     # -------------------------------------------------------------
-    @mock.patch("agents.posting.platforms.instagram.db.get_setting")
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.tunnel.stop")
     @mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url")
     @mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4")
@@ -288,12 +290,13 @@ class TestPostingAgentSuite(unittest.TestCase):
     @mock.patch("agents.posting.platforms.instagram.ig_service._request", side_effect=Exception("HTTP 500 permalink endpoint down"))
     @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", return_value="17999888777")
     def test_permalink_failure_keeps_published(
-        self, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_db
+        self, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_acct
     ):
-        mock_db.side_effect = lambda k: {
-            "META_ACCESS_TOKEN": "IGAA_test_token_123",
-            "IG_USER_ID": "17841440000",
-        }.get(k)
+        mock_acct.return_value = {
+            "platform": "instagram",
+            "account_id": "17841440000",
+            "access_token": "IGAA_test_token_123",
+        }
 
         fake_httpd = mock.Mock()
         fake_httpd.server_address = ("127.0.0.1", 8080)
@@ -312,7 +315,7 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 9. IG error mapped to readable string
     # -------------------------------------------------------------
-    @mock.patch("agents.posting.platforms.instagram.db.get_setting")
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.tunnel.stop")
     @mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url")
     @mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4")
@@ -322,11 +325,12 @@ class TestPostingAgentSuite(unittest.TestCase):
         "agents.posting.platforms.instagram.ig_service.publish_reel",
         side_effect=ig_service.IGPublishError("Media container creation error", step="container"),
     )
-    def test_ig_error_mapped(self, mock_pub, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_db):
-        mock_db.side_effect = lambda k: {
-            "META_ACCESS_TOKEN": "IGAA_test_token_123",
-            "IG_USER_ID": "17841440000",
-        }.get(k)
+    def test_ig_error_mapped(self, mock_pub, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_acct):
+        mock_acct.return_value = {
+            "platform": "instagram",
+            "account_id": "17841440000",
+            "access_token": "IGAA_test_token_123",
+        }
         fake_httpd = mock.Mock()
         fake_httpd.server_address = ("127.0.0.1", 8080)
         mock_srv.return_value = fake_httpd
@@ -341,18 +345,19 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 10. Tunnel closed on error
     # -------------------------------------------------------------
-    @mock.patch("agents.posting.platforms.instagram.db.get_setting")
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.tunnel.stop")
     @mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url")
     @mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4")
     @mock.patch("agents.posting.platforms.instagram.tunnel.open_tunnel", return_value="https://tunnel.ngrok-free.app")
     @mock.patch("agents.posting.platforms.instagram.tunnel.start_file_server")
     @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", side_effect=RuntimeError("Fatal crash inside ig_service"))
-    def test_tunnel_closed_on_error(self, mock_pub, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_db):
-        mock_db.side_effect = lambda k: {
-            "META_ACCESS_TOKEN": "IGAA_test_token_123",
-            "IG_USER_ID": "17841440000",
-        }.get(k)
+    def test_tunnel_closed_on_error(self, mock_pub, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_acct):
+        mock_acct.return_value = {
+            "platform": "instagram",
+            "account_id": "17841440000",
+            "access_token": "IGAA_test_token_123",
+        }
         fake_httpd = mock.Mock()
         fake_httpd.server_address = ("127.0.0.1", 8080)
         mock_srv.return_value = fake_httpd
@@ -543,11 +548,15 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 19. Dry run makes zero network/tunnel calls
     # -------------------------------------------------------------
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.db.get_setting")
-    def test_dry_run_makes_zero_network_or_tunnel_calls(self, mock_db):
+    def test_dry_run_makes_zero_network_or_tunnel_calls(self, mock_db, mock_acct):
+        mock_acct.return_value = {
+            "platform": "instagram",
+            "account_id": "17841440000",
+            "access_token": "IGAA_dry_run_token",
+        }
         mock_db.side_effect = lambda k: {
-            "META_ACCESS_TOKEN": "IGAA_dry_run_token",
-            "IG_USER_ID": "17841440000",
             "NGROK_AUTHTOKEN": "dry_ngrok_token",
         }.get(k)
 
@@ -596,13 +605,17 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 21. CLI entrypoint test
     # -------------------------------------------------------------
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.db.get_setting")
-    def test_cli_runner(self, mock_db):
+    def test_cli_runner(self, mock_db, mock_acct):
         from agents.posting.__main__ import main as cli_main
 
+        mock_acct.return_value = {
+            "platform": "instagram",
+            "account_id": "17841440000",
+            "access_token": "IGAA_dry_run_token",
+        }
         mock_db.side_effect = lambda k: {
-            "META_ACCESS_TOKEN": "IGAA_dry_run_token",
-            "IG_USER_ID": "17841440000",
             "NGROK_AUTHTOKEN": "dry_ngrok_token",
         }.get(k)
 
@@ -618,7 +631,7 @@ class TestPostingAgentSuite(unittest.TestCase):
     # -------------------------------------------------------------
     # 22. Instagram always uses ngrok even if PUBLISH_MODE=resumable
     # -------------------------------------------------------------
-    @mock.patch("agents.posting.platforms.instagram.db.get_setting")
+    @mock.patch("agents.posting.platforms.instagram.get_social_account")
     @mock.patch("agents.posting.platforms.instagram.tunnel.stop")
     @mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url")
     @mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4")
@@ -629,18 +642,17 @@ class TestPostingAgentSuite(unittest.TestCase):
     @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", return_value="17999888777")
     @mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel_local")
     def test_instagram_always_uses_ngrok_even_when_publish_mode_is_resumable(
-        self, mock_local, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_db
+        self, mock_local, mock_pub, mock_req, mock_cfg, mock_srv, mock_open, mock_url, mock_check, mock_stop, mock_acct
     ):
         # Set PUBLISH_MODE=resumable in env AND in mocked settings source
         old_mode = os.environ.get("PUBLISH_MODE")
         os.environ["PUBLISH_MODE"] = "resumable"
         try:
-            mock_db.side_effect = lambda k: {
-                "META_ACCESS_TOKEN": "IGAA_test_token_123",
-                "IG_USER_ID": "17841440000",
-                "NGROK_AUTHTOKEN": "test_ngrok",
-                "PUBLISH_MODE": "resumable",
-            }.get(k)
+            mock_acct.return_value = {
+                "platform": "instagram",
+                "account_id": "17841440000",
+                "access_token": "IGAA_test_token_123",
+            }
 
             fake_httpd = mock.Mock()
             fake_httpd.server_address = ("127.0.0.1", 8080)
@@ -723,7 +735,7 @@ class TestPostingAgentSuite(unittest.TestCase):
         fake_httpd = mock.Mock()
         fake_httpd.server_address = ("127.0.0.1", 8080)
         with (
-            mock.patch("agents.posting.platforms.instagram.db.get_setting") as mock_db,
+            mock.patch("agents.posting.platforms.instagram.get_social_account") as mock_acct,
             mock.patch("agents.posting.platforms.instagram.tunnel.stop") as mock_stop,
             mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url"),
             mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4"),
@@ -731,10 +743,11 @@ class TestPostingAgentSuite(unittest.TestCase):
             mock.patch("agents.posting.platforms.instagram.tunnel.start_file_server", return_value=fake_httpd),
             mock.patch("agents.posting.platforms.instagram.ig_service.publish_reel", side_effect=side_effect),
         ):
-            mock_db.side_effect = lambda k: {
-                "META_ACCESS_TOKEN": "IGAA_test_token_123",
-                "IG_USER_ID": "17841440000",
-            }.get(k)
+            mock_acct.return_value = {
+                "platform": "instagram",
+                "account_id": "17841440000",
+                "access_token": "IGAA_test_token_123",
+            }
             adapter = InstagramAdapter()
             rec = adapter.publish(str(self.video_path), "Test caption #ai")
             mock_stop.assert_called_once_with(fake_httpd)
@@ -876,6 +889,127 @@ class TestPostingAgentSuite(unittest.TestCase):
         by_plat = {p["platform"]: p for p in json.loads(result_file.read_text(encoding="utf-8"))["posts"]}
         self.assertEqual(by_plat["instagram"]["status"], "unknown")
         self.assertEqual(by_plat["youtube"]["status"], "failed")
+
+    # -------------------------------------------------------------
+    # 26. Per-user social account credentials & isolation
+    # -------------------------------------------------------------
+    def test_instagram_adapter_uses_per_user_credentials_without_modifying_ig_service(self):
+        from cryptography.fernet import Fernet
+        from core.settings import service as settings_service
+
+        master_key = Fernet.generate_key().decode("utf-8")
+        db_path = self.base_dir / "social_core.db"
+        token_a = "IGAA_USER_A_TOKEN_SECRET_1111"
+        token_b = "IGAA_USER_B_TOKEN_SECRET_2222"
+        env_token = "IGAA_SERVER_ENV_TOKEN_9999"
+
+        recorded_calls = []
+
+        def fake_requests_request(method, url, timeout=None, **kwargs):
+            recorded_calls.append({"method": method, "url": url, "params": kwargs.get("params"), "data": kwargs.get("data")})
+            resp = mock.Mock()
+            resp.ok = True
+            resp.status_code = 200
+            if url.endswith("/media"):
+                resp.json.return_value = {"id": "container_1"}
+            elif url.endswith("/container_1"):
+                resp.json.return_value = {"status_code": "FINISHED"}
+            elif url.endswith("/media_publish"):
+                resp.json.return_value = {"id": "media_published_1"}
+            else:
+                resp.json.return_value = {"permalink": "https://www.instagram.com/reel/multiuser/"}
+            return resp
+
+        fake_httpd = mock.Mock()
+        fake_httpd.server_address = ("127.0.0.1", 8080)
+        orig_get_creds = ig_service.get_credentials
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SETTINGS_MASTER_KEY": master_key,
+                    "META_ACCESS_TOKEN": env_token,
+                    "IG_USER_ID": "99999999999",
+                },
+                clear=False,
+            ),
+            mock.patch("agents.posting.platforms.instagram.tunnel.stop"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.check_public_url"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.url_name", return_value="final_video.mp4"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.open_tunnel", return_value="https://tunnel.ngrok-free.app"),
+            mock.patch("agents.posting.platforms.instagram.tunnel.start_file_server", return_value=fake_httpd),
+            mock.patch.object(ig_service.requests, "request", side_effect=fake_requests_request),
+            mock.patch("ig_service.get_config", return_value=("graph.instagram.com", "v26.0", "https://graph.instagram.com/v26.0")),
+        ):
+            settings_service.set_social_account(
+                "instagram", "11111111111", token_a, user_id="user-a", db_path=db_path
+            )
+            settings_service.set_social_account(
+                "instagram", "22222222222", token_b, user_id="user-b", db_path=db_path
+            )
+
+            # user-a posts with user-a creds
+            adapter_a = InstagramAdapter(user_id="user-a", db_path=db_path)
+            rec_a = adapter_a.publish(str(self.video_path), "Post from A #a")
+            self.assertEqual(rec_a.status, "published")
+            self.assertIs(ig_service.get_credentials, orig_get_creds)
+
+            calls_a = list(recorded_calls)
+            recorded_calls.clear()
+            self.assertTrue(any("11111111111/media" in c["url"] for c in calls_a))
+            self.assertTrue(any((c["data"] or {}).get("access_token") == token_a for c in calls_a))
+            self.assertFalse(any(token_b in str(c) or env_token in str(c) for c in calls_a))
+
+            # user-b posts with user-b creds
+            adapter_b = InstagramAdapter(user_id="user-b", db_path=db_path)
+            rec_b = adapter_b.publish(str(self.video_path), "Post from B #b")
+            self.assertEqual(rec_b.status, "published")
+            self.assertIs(ig_service.get_credentials, orig_get_creds)
+
+            calls_b = list(recorded_calls)
+            recorded_calls.clear()
+            self.assertTrue(any("22222222222/media" in c["url"] for c in calls_b))
+            self.assertTrue(any((c["data"] or {}).get("access_token") == token_b for c in calls_b))
+            self.assertFalse(any(token_a in str(c) or env_token in str(c) for c in calls_b))
+
+            # user-c has no saved account and MUST NOT fall back to server .env
+            adapter_c = InstagramAdapter(user_id="user-c", db_path=db_path)
+            rec_c = adapter_c.publish(str(self.video_path), "Post from C #c")
+            self.assertEqual(rec_c.status, "failed")
+            self.assertIn("Missing credentials", rec_c.error)
+            self.assertEqual(recorded_calls, [])
+
+    def test_posting_agent_passes_user_id_and_supports_legacy_fake_adapter(self):
+        # Adapter without user_id parameter still works
+        class StrictLegacyAdapter(PublishAdapter):
+            def __init__(self):
+                super().__init__(platform="instagram")
+                self.called = False
+
+            def publish(self, video_path: str, text: str, dry_run: bool = False) -> PublishRecord:
+                self.called = True
+                return PublishRecord(platform="instagram", status="published", platform_post_id="leg_1")
+
+        legacy = StrictLegacyAdapter()
+        agent = PostingAgent(adapters={"instagram": legacy}, lock_path=self.lock_file)
+        task = AgentTask(run_id=self.run_id, run_dir=str(self.run_dir), spec=self.spec, user_id="user-z")
+        res = agent.run(task)
+        self.assertEqual(res.status, "ok")
+        self.assertTrue(legacy.called)
+
+        # Default adapter receives user_id from task
+        with mock.patch("agents.posting.agent.InstagramAdapter") as mock_cls:
+            mock_inst = mock.Mock()
+            mock_inst.publish.return_value = PublishRecord(
+                platform="instagram", status="published", platform_post_id="u_1"
+            )
+            mock_cls.return_value = mock_inst
+            agent2 = PostingAgent(lock_path=self.lock_file)
+            (self.run_dir / "posting" / "result.json").unlink()
+            res2 = agent2.run(task)
+            self.assertEqual(res2.status, "ok")
+            mock_cls.assert_called_once_with(user_id="user-z")
 
 
 if __name__ == "__main__":

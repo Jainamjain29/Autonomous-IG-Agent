@@ -180,7 +180,19 @@ class QCAgent(BaseAgent):
         passed = len(failing_blockers) == 0
 
         # 9. Execute Advisory AI Critic
-        ai_review = run_advisory_critic(plan_data, srt_text, all_checks, run_id=task.run_id)
+        user_id = (
+            getattr(task, "user_id", None)
+            or getattr(task.spec, "user_id", None)
+            or "local"
+        )
+        user_id = str(user_id).strip() or "local"
+        ai_review = run_advisory_critic(
+            plan_data,
+            srt_text,
+            all_checks,
+            run_id=task.run_id,
+            user_id=user_id,
+        )
 
         # 10. Write Primary Output: qc/report.json
         report_data = {

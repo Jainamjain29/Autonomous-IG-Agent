@@ -155,12 +155,20 @@ class ContentAgent(BaseAgent):
         if provider:
             llm_kwargs["provider"] = provider
 
+        user_id = (
+            getattr(task, "user_id", None)
+            or getattr(task.spec, "user_id", None)
+            or "local"
+        )
+        user_id = str(user_id).strip() or "local"
+
         try:
             response = llm.complete(
                 agent="content",
                 messages=messages,
                 json_schema=PLAN_JSON_SCHEMA,
                 run_id=task.run_id,
+                user_id=user_id,
                 **llm_kwargs,
             )
         except Exception as e:
@@ -225,6 +233,7 @@ class ContentAgent(BaseAgent):
                     messages=repair_messages,
                     json_schema=PLAN_JSON_SCHEMA,
                     run_id=task.run_id,
+                    user_id=user_id,
                     **llm_kwargs,
                 )
                 repaired_data = repair_resp.data

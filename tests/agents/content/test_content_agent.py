@@ -954,6 +954,30 @@ class TestContentAgent(unittest.TestCase):
         vp4 = "A vertical 9:16 shot of a glowing phone."
         self.assertTrue(ensure_visual_prompt_style(vp4).endswith(VISUAL_PROMPT_STYLE_SUFFIX))
 
+    def test_user_id_forwarded_to_llm_complete(self):
+        """Prompt 4 Item 5: ContentAgent forwards user_id to both primary and repair llm.complete() calls."""
+        from unittest import mock
+
+        spec = RunSpec(mode="generate", topic="AI tools", platforms=["instagram"], user_id="tenant_abc")
+        _, _, task = self._setup_run(spec)
+        task.user_id = "tenant_abc"
+
+        seen_user_ids = []
+        valid_plan = _make_valid_plan(topic="AI tools")
+
+        def fake_complete(*args, **kwargs):
+            seen_user_ids.append(kwargs.get("user_id"))
+            if len(seen_user_ids) == 1:
+                # Return invalid plan to trigger repair call
+                return mock.Mock(data={"invalid": True}, text='{"invalid": true}')
+            return mock.Mock(data=valid_plan, text=json.dumps(valid_plan))
+
+        with mock.patch("agents.content.agent.llm.complete", side_effect=fake_complete):
+            res = ContentAgent(provider="fake").run(task)
+
+        self.assertEqual(res.status, "ok", msg=res.error)
+        self.assertEqual(seen_user_ids, ["tenant_abc", "tenant_abc"])
+
 
 if __name__ == "__main__":
     unittest.main()

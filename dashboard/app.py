@@ -406,6 +406,23 @@ def render_runs_page() -> None:
     if run_error:
         st.error(translate_error_message(run_error))
 
+    if status == "WAITING_FOR_QUOTA":
+        reset_display = (
+            str(run_data.get("quota_reset_ist") or "").strip()
+            or format_ist_12h(run_data.get("quota_reset_at"))
+        )
+        if reset_display and reset_display != "—":
+            st.warning(
+                f"⏳ **Paused waiting for API quota.** "
+                f"Quota resets around **{reset_display}**. "
+                "Click **Resume** after the reset (or once you switch models or keys)."
+            )
+        else:
+            st.warning(
+                "⏳ **Paused waiting for API quota.** "
+                "Click **Resume** after your quota resets (or once you switch models or keys)."
+            )
+
     if recovery_needed:
         st.warning(
             "⚠️ **Check Instagram first — this publish may already be live.** "
@@ -623,7 +640,7 @@ def render_runs_page() -> None:
             st.caption("Approve is disabled until QC passes.")
 
     resume_enabled = (
-        status in {"FAILED", "INTERRUPTED", "CREATED"}
+        status in {"FAILED", "INTERRUPTED", "CREATED", "WAITING_FOR_QUOTA"}
         and not worker_alive
         and not just_launched
         and not recovery_needed
@@ -645,7 +662,7 @@ def render_runs_page() -> None:
                 st.rerun()
             except Exception as exc:
                 st.error(translate_error_message(str(exc)))
-        if just_launched and status in {"FAILED", "INTERRUPTED", "CREATED"}:
+        if just_launched and status in {"FAILED", "INTERRUPTED", "CREATED", "WAITING_FOR_QUOTA"}:
             launched_pid = launched_workers[selected_run_id]
             st.info(
                 f"Resume worker launched (PID {launched_pid}) — logging to `worker.log`. "

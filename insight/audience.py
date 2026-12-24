@@ -6,6 +6,7 @@ All operations are ANALYSIS ONLY; comments are never posted, replied to, or dele
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -15,7 +16,6 @@ from typing import Any
 
 from sqlalchemy import distinct, func, select
 
-import database as db
 from .models import Comment, CommentLabel, MetricSnapshot, MetricValue, Publication
 from .timeutil import UTC
 
@@ -26,6 +26,9 @@ DEFAULT_MODEL_NAME = "gemini-2.5-flash"
 GEMINI_TIMEOUT_SECONDS = 30
 BATCH_SIZE = 20
 MAX_COMMENTS_PER_RUN = 100
+COMMENT_BATCH_JSON_SCHEMA: dict[str, Any] = {"type": "array"}
+
+_last_model_var: ContextVar[str | None] = ContextVar("insight_audience_last_model", default=None)
 
 TAXONOMY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seeds", "comment_taxonomy.v1.json")
 
@@ -97,39 +100,54 @@ def classify_comments_batch(
     api_key: str | None = None,
     model_name: str | None = None,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    user_id: str = "local",
 ) -> list[dict[str, Any]]:
-    """Call Gemini to classify a batch of comments."""
-    import google.generativeai as genai
+    """Classify a batch of comments via core.llm.complete.
+
+    `api_key` and `model_name` are kept for backward compatibility; when omitted,
+    core.llm.complete resolves provider, model, and API key from AI Settings / config/agents.yaml.
+    """
+    from core.llm import complete
 
     taxonomy = load_comment_taxonomy()
     allowed_categories = set(taxonomy.get("category", []))
     allowed_sentiments = set(taxonomy.get("sentiment", []))
 
-    key = api_key or db.get_setting("GEMINI_API_KEY")
-    if not key:
-        raise RuntimeError("Missing GEMINI_API_KEY for audience classification")
-
-    model_to_use = model_name or db.get_setting("GEMINI_MODEL") or DEFAULT_MODEL_NAME
-    genai.configure(api_key=key)
-    model = genai.GenerativeModel(model_to_use)
-
     prompt = _build_batch_prompt(comments_batch, taxonomy, existing_themes or [])
-    response = model.generate_content(
-        prompt,
-        generation_config={"response_mime_type": "application/json"},
-        request_options={"timeout": GEMINI_TIMEOUT_SECONDS},
+
+    overrides: dict[str, Any] = {}
+    if model_name is not None:
+        overrides["model"] = model_name
+    if api_key is not None:
+        overrides["api_key"] = api_key
+
+    response = complete(
+        agent="insight",
+        messages=[{"role": "user", "content": prompt}],
+        json_schema=COMMENT_BATCH_JSON_SCHEMA,
+        user_id=user_id,
+        timeout_s=GEMINI_TIMEOUT_SECONDS,
+        **overrides,
     )
 
-    raw_text = response.text.strip()
-    try:
-        data = json.loads(raw_text)
-        if isinstance(data, dict) and "comments" in data:
-            data = data["comments"]
-        if not isinstance(data, list):
+    resp_model = getattr(response, "model", None)
+    _last_model_var.set(resp_model if isinstance(resp_model, str) and resp_model else None)
+
+    resp_data = getattr(response, "data", None)
+    raw_text = (getattr(response, "text", None) or "").strip()
+    if isinstance(resp_data, list):
+        data = resp_data
+    elif isinstance(resp_data, dict) and "comments" in resp_data and isinstance(resp_data["comments"], list):
+        data = resp_data["comments"]
+    else:
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and "comments" in parsed:
+                parsed = parsed["comments"]
+            data = parsed if isinstance(parsed, list) else []
+        except Exception as exc:
+            logger.warning(f"[audience] Failed to parse model JSON: {raw_text[:200]} ({exc})")
             data = []
-    except Exception as exc:
-        logger.warning(f"[audience] Failed to parse model JSON: {raw_text[:200]} ({exc})")
-        data = []
 
     # Map responses by comment id
     parsed_by_id = {}
@@ -183,6 +201,7 @@ def tag_unlabelled_comments(
     max_comments: int = MAX_COMMENTS_PER_RUN,
     model_name: str | None = None,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    user_id: str = "local",
 ) -> int:
     """Find unlabelled audience comments (excluding own account) and classify them in batches."""
     # Find existing labelled comment IDs for this prompt version
@@ -210,7 +229,6 @@ def tag_unlabelled_comments(
         if t[0]
     ]
 
-    model_used = model_name or db.get_setting("GEMINI_MODEL") or DEFAULT_MODEL_NAME
     total_tagged = 0
 
     # Process in batches
@@ -218,16 +236,21 @@ def tag_unlabelled_comments(
         batch = unlabelled[i:i + BATCH_SIZE]
         batch_dicts = [{"id": c.id, "text": c.text} for c in batch]
 
+        token = _last_model_var.set(None)
         try:
             classified = classify_comments_batch(
                 batch_dicts,
                 existing_themes=existing_themes,
-                model_name=model_used,
+                model_name=model_name,
                 prompt_version=prompt_version,
+                user_id=user_id,
             )
+            model_used = _last_model_var.get() or model_name or DEFAULT_MODEL_NAME
         except Exception as exc:
-            logger.warning(f"[audience] Gemini classification batch error: {exc}")
+            logger.warning(f"[audience] AI classification batch error: {exc}")
             continue
+        finally:
+            _last_model_var.reset(token)
 
         now = datetime.now(UTC)
         for item in classified:

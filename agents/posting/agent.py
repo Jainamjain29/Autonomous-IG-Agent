@@ -1,6 +1,7 @@
 """Posting Agent: publishes approved videos across social platforms."""
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from pathlib import Path
@@ -32,17 +33,22 @@ class PostingAgent(BaseAgent):
         self.adapters = adapters or {}
         self.lock_path = lock_path
 
-    def _get_adapter(self, platform: str) -> Optional[PublishAdapter]:
+    def _get_adapter(self, platform: str, user_id: str = "local") -> Optional[PublishAdapter]:
         if platform in self.adapters:
             return self.adapters[platform]
         if platform == "instagram":
-            return InstagramAdapter()
+            return InstagramAdapter(user_id=user_id)
         elif platform == "youtube":
             return YouTubeAdapter()
         return None
 
     def run(self, task: AgentTask) -> AgentResult:
         run_dir = Path(task.run_dir)
+        user_id = (
+            getattr(task, "user_id", None)
+            or getattr(task.spec, "user_id", None)
+            or "local"
+        )
         effective_dry_run = (
             self.dry_run
             or getattr(task, "dry_run", False)
@@ -255,7 +261,7 @@ class PostingAgent(BaseAgent):
                     "posting_platform_start",
                     {"platform": platform_name, "dry_run": effective_dry_run},
                 )
-                adapter = self._get_adapter(platform_name)
+                adapter = self._get_adapter(platform_name, user_id=user_id)
                 if not adapter:
                     record = PublishRecord(
                         platform=platform_name,
@@ -264,11 +270,22 @@ class PostingAgent(BaseAgent):
                     )
                 else:
                     if platform_name == "instagram":
-                        record = adapter.publish(
-                            video_path=str(video_file),
-                            text=final_ig_caption,
-                            dry_run=effective_dry_run,
-                        )
+                        pub_kwargs: Dict[str, Any] = {
+                            "video_path": str(video_file),
+                            "text": final_ig_caption,
+                            "dry_run": effective_dry_run,
+                        }
+                        try:
+                            sig = inspect.signature(adapter.publish)
+                            accepts_user_id = "user_id" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                        except (TypeError, ValueError):
+                            accepts_user_id = False
+                        if accepts_user_id:
+                            pub_kwargs["user_id"] = user_id
+                        record = adapter.publish(**pub_kwargs)
                     elif platform_name == "youtube":
                         record = adapter.publish(
                             video_path=str(video_file),

@@ -6,6 +6,7 @@ Turns performance analysis and audience signals into actionable weekly decisions
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -19,7 +20,6 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-import database as db
 from .analysis import (
     HUMAN_LABELS,
     POSTING_BLOCKS,
@@ -52,6 +52,8 @@ DEFAULT_MODEL_NAME = "gemini-2.5-flash"
 GEMINI_TIMEOUT_SECONDS = 30
 IST = ZoneInfo("Asia/Kolkata")
 TAXONOMY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seeds", "taxonomy.v1.json")
+
+_last_model_var: ContextVar[str | None] = ContextVar("insight_recommend_last_model", default=None)
 
 # Number guard mappings
 WORD_TO_NUMBER = {
@@ -237,23 +239,39 @@ def validate_ai_quality(text: str) -> tuple[bool, str]:
     return True, ""
 
 
-def call_gemini_wording(prompt: str, api_key: str | None = None, model_name: str | None = None) -> str | None:
-    """Call Gemini for language generation with 30s timeout."""
-    key = api_key or db.get_setting("GEMINI_API_KEY")
-    if not key:
-        return None
+def call_gemini_wording(
+    prompt: str,
+    api_key: str | None = None,
+    model_name: str | None = None,
+    user_id: str = "local",
+) -> str | None:
+    """Call the insight LLM for language generation with 30s timeout.
 
-    model = model_name or db.get_setting("GEMINI_MODEL") or DEFAULT_MODEL_NAME
+    `api_key` and `model_name` are kept for backward compatibility; when omitted,
+    core.llm.complete resolves provider, model, and API key from AI Settings / config/agents.yaml.
+    """
+    from core.llm import complete
+
+    overrides: dict[str, Any] = {}
+    if model_name is not None:
+        overrides["model"] = model_name
+    if api_key is not None:
+        overrides["api_key"] = api_key
 
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=key)
-        client = genai.GenerativeModel(model)
-        resp = client.generate_content(prompt, request_options={"timeout": GEMINI_TIMEOUT_SECONDS})
+        resp = complete(
+            agent="insight",
+            messages=[{"role": "user", "content": prompt}],
+            user_id=user_id,
+            timeout_s=GEMINI_TIMEOUT_SECONDS,
+            **overrides,
+        )
+        resp_model = getattr(resp, "model", None)
+        _last_model_var.set(resp_model if isinstance(resp_model, str) and resp_model else None)
         if resp and resp.text:
             return resp.text.strip().replace('"', '')
     except Exception as e:
-        logger.warning(f"Gemini wording call failed: {e}")
+        logger.warning(f"Insight wording call failed: {e}")
         return None
 
     return None
@@ -554,6 +572,7 @@ def generate_weekly_recommendation_set(
     force: bool = False,
     api_key: str | None = None,
     model_name: str | None = None,
+    user_id: str = "local",
 ) -> RecommendationSet:
     """Generate or retrieve the recommendation set for the current IST week."""
     current_dt = now or datetime.now(UTC)
@@ -579,7 +598,7 @@ def generate_weekly_recommendation_set(
         week_key=week_key,
         mode=mode,
         generated_at=current_dt,
-        model=model_name or db.get_setting("GEMINI_MODEL") or DEFAULT_MODEL_NAME,
+        model=model_name,
         prompt_version=DEFAULT_PROMPT_VERSION,
     )
     session.add(rec_set)
@@ -605,13 +624,26 @@ def generate_weekly_recommendation_set(
             f"5. Every number in your text MUST be present in the details. "
             f"6. Return ONLY the plain text sentences."
         )
-        candidate = call_gemini_wording(prompt, api_key=api_key, model_name=model_name)
+        token = _last_model_var.set(None)
+        try:
+            candidate = call_gemini_wording(
+                prompt,
+                api_key=api_key,
+                model_name=model_name,
+                user_id=user_id,
+            )
+            used_model = _last_model_var.get()
+        finally:
+            _last_model_var.reset(token)
+
         if candidate:
             q_ok, q_reason = validate_ai_quality(candidate)
             n_ok, n_reason = validate_ai_text(candidate, facts)
             if q_ok and n_ok:
                 ai_text = candidate
                 is_ai = True
+                if used_model and not rec_set.model:
+                    rec_set.model = used_model
             else:
                 reason = q_reason if not q_ok else n_reason
                 logger.info(f"AI wording rejected by guards ({reason}): {candidate}")
@@ -645,8 +677,9 @@ def generate_post_feedback(
     now: datetime | None = None,
     api_key: str | None = None,
     model_name: str | None = None,
+    user_id: str = "local",
 ) -> PostFeedback | None:
-    """Generate per-post feedback. In <5 posts tier, strictly template facts only; no Gemini call."""
+    """Generate per-post feedback. In <5 posts tier, strictly template facts only; no LLM call."""
     current_dt = now or datetime.now(UTC)
 
     # Find the most mature snapshot available (prefer 7d > 48h > 24h > 1h > adhoc)
@@ -780,7 +813,18 @@ def generate_post_feedback(
         f"5. Use 'associated with', NEVER causal words like 'cause' or 'because of'. "
         f"6. Return only plain text."
     )
-    candidate = call_gemini_wording(prompt, api_key=api_key, model_name=model_name)
+    token = _last_model_var.set(None)
+    try:
+        candidate = call_gemini_wording(
+            prompt,
+            api_key=api_key,
+            model_name=model_name,
+            user_id=user_id,
+        )
+        used_model = _last_model_var.get()
+    finally:
+        _last_model_var.reset(token)
+
     if candidate:
         q_ok, q_reason = validate_ai_quality(candidate)
         n_ok, n_reason = validate_ai_text(candidate, ai_facts)
@@ -799,7 +843,7 @@ def generate_post_feedback(
         facts_json=json.dumps(facts),
         text=final_text,
         is_ai_text=is_ai,
-        model=model_name or db.get_setting("GEMINI_MODEL") or DEFAULT_MODEL_NAME if is_ai else None,
+        model=(used_model or model_name) if is_ai else None,
         prompt_version=DEFAULT_PROMPT_VERSION,
         generated_at=current_dt,
     )
@@ -808,12 +852,16 @@ def generate_post_feedback(
     return fb
 
 
-def generate_all_post_feedback(session: Session, now: datetime | None = None) -> int:
+def generate_all_post_feedback(
+    session: Session,
+    now: datetime | None = None,
+    user_id: str = "local",
+) -> int:
     """Generate or update post feedback for all publications with snapshots."""
     pubs = session.scalars(select(Publication)).all()
     count = 0
     for pub in pubs:
-        res = generate_post_feedback(session, pub, now=now)
+        res = generate_post_feedback(session, pub, now=now, user_id=user_id)
         if res:
             count += 1
     session.flush()

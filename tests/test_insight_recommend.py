@@ -30,6 +30,7 @@ from insight.models import (
 )
 from insight.recommend import (
     IST,
+    call_gemini_wording,
     count_usable_7d_posts,
     generate_all_post_feedback,
     generate_evidence_recommendations,
@@ -470,6 +471,102 @@ class StreamlitRecommendationsTabTests(unittest.TestCase):
                     os.environ["INSIGHT_VIEW_DB_PATH"] = old_env
                 elif "INSIGHT_VIEW_DB_PATH" in os.environ:
                     del os.environ["INSIGHT_VIEW_DB_PATH"]
+
+
+class RecommendLLMGatewayTests(unittest.TestCase):
+    def test_recommend_module_does_not_import_google_generativeai(self):
+        import pathlib
+
+        src = pathlib.Path(__file__).resolve().parent.parent / "insight" / "recommend.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertNotIn("import google.generativeai", text)
+        self.assertNotIn("from google.generativeai", text)
+
+    @mock.patch("core.llm.complete")
+    def test_call_gemini_wording_routes_via_core_llm_complete(self, mock_complete):
+        from core.llm import LLMResponse
+
+        mock_complete.return_value = LLMResponse(
+            text='"Try a short explainer on Friday evening."',
+            data=None,
+            provider="openai_compat",
+            model="gpt-4o-mini",
+            tokens_in=10,
+            tokens_out=10,
+            cost_usd=0.0,
+            latency_ms=4,
+        )
+
+        out = call_gemini_wording("Give me a recommendation", user_id="user_99")
+        self.assertEqual(out, "Try a short explainer on Friday evening.")
+        mock_complete.assert_called_once()
+        kwargs = mock_complete.call_args.kwargs
+        self.assertEqual(kwargs["agent"], "insight")
+        self.assertEqual(kwargs["user_id"], "user_99")
+        self.assertNotIn("model", kwargs)
+
+    @mock.patch("core.llm.complete")
+    def test_call_gemini_wording_returns_none_on_error(self, mock_complete):
+        from core.llm import LLMError
+
+        mock_complete.side_effect = LLMError("Provider down")
+        out = call_gemini_wording("Prompt", user_id="user_99")
+        self.assertIsNone(out)
+
+    @mock.patch("core.llm.complete")
+    def test_weekly_recs_fallback_to_template_on_error_and_reject_invalid_ai(self, mock_complete):
+        from core.llm import LLMError, LLMResponse
+
+        now = datetime(2026, 10, 4, 12, 0, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "rec_llm.db")
+            engine = make_engine(sqlite_url(db_path))
+            upgrade_db(engine)
+
+            with session_factory(engine)() as session:
+                # 1. Error falls back cleanly to template text
+                mock_complete.side_effect = LLMError("Timeout")
+                rec_set = generate_weekly_recommendation_set(session, now=now, user_id="u_err")
+                self.assertGreaterEqual(len(rec_set.recommendations), 3)
+                self.assertTrue(all(not r.is_ai_text for r in rec_set.recommendations))
+                for call in mock_complete.call_args_list:
+                    self.assertEqual(call.kwargs["agent"], "insight")
+                    self.assertEqual(call.kwargs["user_id"], "u_err")
+                    self.assertNotIn("model", call.kwargs)
+
+                # 2. Bad AI text (hallucinated number + backticks) is rejected by guards
+                mock_complete.reset_mock()
+                mock_complete.side_effect = None
+                mock_complete.return_value = LLMResponse(
+                    text="Try `software_apps` and get 999999 views!",
+                    data=None,
+                    provider="fake",
+                    model="custom-insight-model",
+                    tokens_in=10,
+                    tokens_out=10,
+                    cost_usd=0.0,
+                    latency_ms=2,
+                )
+                rec_set2 = generate_weekly_recommendation_set(session, now=now, force=True, user_id="u_guard")
+                self.assertTrue(all(not r.is_ai_text for r in rec_set2.recommendations))
+                self.assertIsNone(rec_set2.model)
+
+                # 3. Clean valid AI text is accepted and records actual resp.model
+                mock_complete.return_value = LLMResponse(
+                    text="Try a clear explainer video with a direct hook posted this week.",
+                    data=None,
+                    provider="fake",
+                    model="custom-insight-model",
+                    tokens_in=10,
+                    tokens_out=10,
+                    cost_usd=0.0,
+                    latency_ms=2,
+                )
+                rec_set3 = generate_weekly_recommendation_set(session, now=now, force=True, user_id="u_ok")
+                self.assertTrue(all(r.is_ai_text for r in rec_set3.recommendations))
+                self.assertEqual(rec_set3.model, "custom-insight-model")
+
+            engine.dispose()
 
 
 if __name__ == "__main__":

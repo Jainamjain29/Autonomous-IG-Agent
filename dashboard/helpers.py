@@ -31,6 +31,7 @@ STAGE_ORDER = ("content", "video_gen", "sync_merge", "qc", "posting")
 STATUS_LABELS: Dict[str, str] = {
     "CREATED": "🟡 CREATED",
     "RUNNING": "🔵 RUNNING",
+    "WAITING_FOR_QUOTA": "⏳ WAITING_FOR_QUOTA",
     "PENDING_APPROVAL": "🟠 PENDING_APPROVAL",
     "APPROVED": "🟢 APPROVED",
     "PUBLISHING": "🟣 PUBLISHING",

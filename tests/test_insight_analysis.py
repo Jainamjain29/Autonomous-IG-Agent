@@ -152,43 +152,56 @@ class TaggingTests(unittest.TestCase):
         self.assertNotEqual(h1, h3)
         self.assertEqual(len(h1), 64)
 
-    @mock.patch("insight.tagging.db.get_setting")
-    @mock.patch("google.generativeai.GenerativeModel")
-    @mock.patch("google.generativeai.configure")
-    def test_classify_caption_valid(self, mock_configure, mock_model_cls, mock_setting):
-        mock_setting.return_value = "fake_key"
-        mock_model = mock.Mock()
-        mock_model_cls.return_value = mock_model
+    @mock.patch("core.llm.complete")
+    def test_classify_caption_valid(self, mock_complete):
+        from core.llm import LLMResponse
 
-        mock_resp = mock.Mock()
-        mock_resp.text = json.dumps({
+        payload = {
             "topic": {"value": "ai_tools", "confidence": 0.95},
             "format": {"value": "explainer", "confidence": 0.88},
             "hook": {"value": "problem_solution", "confidence": 0.9},
-        })
-        mock_model.generate_content.return_value = mock_resp
+        }
+        mock_complete.return_value = LLMResponse(
+            text=json.dumps(payload),
+            data=payload,
+            provider="fake",
+            model="test-insight-model",
+            tokens_in=10,
+            tokens_out=20,
+            cost_usd=0.0,
+            latency_ms=5,
+        )
 
-        res = classify_caption("Learn how this new AI tool works #ai")
+        res = classify_caption("Learn how this new AI tool works #ai", user_id="user_42")
         self.assertEqual(res["topic"]["value"], "ai_tools")
         self.assertEqual(res["topic"]["confidence"], 0.95)
         self.assertEqual(res["format"]["value"], "explainer")
         self.assertEqual(res["hook"]["value"], "problem_solution")
 
-    @mock.patch("insight.tagging.db.get_setting")
-    @mock.patch("google.generativeai.GenerativeModel")
-    @mock.patch("google.generativeai.configure")
-    def test_classify_caption_invalid_taxonomy_becomes_unknown(self, mock_configure, mock_model_cls, mock_setting):
-        mock_setting.return_value = "fake_key"
-        mock_model = mock.Mock()
-        mock_model_cls.return_value = mock_model
+        mock_complete.assert_called_once()
+        kwargs = mock_complete.call_args.kwargs
+        self.assertEqual(kwargs["agent"], "insight")
+        self.assertEqual(kwargs["user_id"], "user_42")
+        self.assertNotIn("model", kwargs)
 
-        mock_resp = mock.Mock()
-        mock_resp.text = json.dumps({
-            "topic": {"value": "INVALID_TOPIC_NAME", "confidence": 0.99},
-            "format": {"value": "how_to", "confidence": 0.8},
-            "hook": {"value": "unknown_hook_value", "confidence": 0.7},
-        })
-        mock_model.generate_content.return_value = mock_resp
+    @mock.patch("core.llm.complete")
+    def test_classify_caption_invalid_taxonomy_becomes_unknown(self, mock_complete):
+        from core.llm import LLMResponse
+
+        mock_complete.return_value = LLMResponse(
+            text=json.dumps({
+                "topic": {"value": "INVALID_TOPIC_NAME", "confidence": 0.99},
+                "format": {"value": "how_to", "confidence": 0.8},
+                "hook": {"value": "unknown_hook_value", "confidence": 0.7},
+            }),
+            data=None,
+            provider="fake",
+            model="test-insight-model",
+            tokens_in=10,
+            tokens_out=20,
+            cost_usd=0.0,
+            latency_ms=5,
+        )
 
         res = classify_caption("Random text")
         self.assertEqual(res["topic"]["value"], "unknown")
@@ -196,6 +209,87 @@ class TaggingTests(unittest.TestCase):
         self.assertEqual(res["format"]["value"], "how_to")
         self.assertEqual(res["hook"]["value"], "unknown")
         self.assertEqual(res["hook"]["confidence"], 0.0)
+
+    @mock.patch("core.llm.complete")
+    def test_classify_caption_invalid_json_returns_unknown(self, mock_complete):
+        from core.llm import LLMResponse
+
+        mock_complete.return_value = LLMResponse(
+            text="not valid json {{{",
+            data=None,
+            provider="fake",
+            model="test-insight-model",
+            tokens_in=5,
+            tokens_out=5,
+            cost_usd=0.0,
+            latency_ms=2,
+        )
+
+        res = classify_caption("Some caption")
+        for dim in ("topic", "format", "hook"):
+            self.assertEqual(res[dim], {"value": "unknown", "confidence": 0.0})
+
+    def test_tagging_module_does_not_import_google_generativeai(self):
+        import pathlib
+
+        src = pathlib.Path(__file__).resolve().parent.parent / "insight" / "tagging.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertNotIn("import google.generativeai", text)
+        self.assertNotIn("from google.generativeai", text)
+
+    @mock.patch("core.llm.complete")
+    def test_tag_untagged_publications_forwards_user_id_and_handles_error(self, mock_complete):
+        from core.llm import LLMError, LLMResponse
+
+        payload = {
+            "topic": {"value": "programming", "confidence": 0.9},
+            "format": {"value": "how_to", "confidence": 0.85},
+            "hook": {"value": "question", "confidence": 0.75},
+        }
+        mock_complete.side_effect = [
+            LLMResponse(
+                text=json.dumps(payload),
+                data=payload,
+                provider="openai_compat",
+                model="gpt-4o-mini",
+                tokens_in=10,
+                tokens_out=10,
+                cost_usd=0.0,
+                latency_ms=3,
+            ),
+            LLMError("Gateway failed"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "tag_multi_test.db")
+            engine = make_engine(sqlite_url(db_path))
+            upgrade_db(engine)
+
+            with session_factory(engine)() as session:
+                acct = Account(id=1, platform="instagram", platform_account_id="A1", handle="tester", connected_at=T0)
+                pub1 = Publication(
+                    id=1, platform="instagram", platform_post_id="P1", account_id=1,
+                    media_type="VIDEO", media_product_type="REELS", caption="One", published_at=T0,
+                )
+                pub2 = Publication(
+                    id=2, platform="instagram", platform_post_id="P2", account_id=1,
+                    media_type="VIDEO", media_product_type="REELS", caption="Two", published_at=T0,
+                )
+                session.add_all([acct, pub1, pub2])
+                session.commit()
+
+                count = tag_untagged_publications(session, [pub1, pub2], user_id="tenant_9")
+                self.assertEqual(count, 1)
+                tags = session.scalars(select(PostTag).filter_by(publication_id=1)).all()
+                self.assertEqual(len(tags), 3)
+                self.assertEqual(tags[0].model, "gpt-4o-mini")
+                self.assertEqual(mock_complete.call_count, 2)
+                for call in mock_complete.call_args_list:
+                    self.assertEqual(call.kwargs["agent"], "insight")
+                    self.assertEqual(call.kwargs["user_id"], "tenant_9")
+                    self.assertNotIn("model", call.kwargs)
+
+            engine.dispose()
 
     @mock.patch("insight.tagging.classify_caption")
     def test_tag_publication_and_retag_rules(self, mock_classify):

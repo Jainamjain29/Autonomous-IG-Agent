@@ -12,6 +12,7 @@ import yaml
 
 from core.agent import BaseAgent
 from core.contracts import AgentResult, AgentTask
+from core.llm.providers import LLMQuotaExhaustedError, format_reset_ist, redact_secrets
 from core.runfolder import append_event
 from agents.video_gen.defaults import (
     DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
@@ -242,10 +243,43 @@ class VideoGenAgent(BaseAgent):
         character = CharacterModel.build(description=char_desc, reference_image=char_img)
 
         # 3. Prepare engine for run
+        user_id = (
+            getattr(task, "user_id", None)
+            or getattr(task.spec, "user_id", None)
+            or "local"
+        )
+        user_id = str(user_id).strip() or "local"
+
+        def _quota_pause_result(info: Dict[str, Any]) -> AgentResult:
+            reset_at_utc = info.get("quota_reset_at")
+            reset_ist = info.get("quota_reset_ist") or "unknown"
+            redacted_msg = info.get("error") or "LLM quota exhausted"
+            return AgentResult(
+                status="waiting_for_quota",
+                summary=f"Paused: quota reached. Resets at {reset_ist}",
+                error=redacted_msg,
+                meta={
+                    "quota_reset_at": reset_at_utc,
+                    "quota_reset_ist": reset_ist,
+                },
+            )
+
+        def _extract_quota_info(qe: LLMQuotaExhaustedError) -> Dict[str, Any]:
+            reset_at_utc = getattr(qe, "reset_at_utc", None)
+            reset_ist = getattr(qe, "reset_ist", None)
+            if not reset_at_utc or not reset_ist:
+                reset_at_utc, reset_ist = format_reset_ist(getattr(qe, "retry_after_s", None))
+            return {
+                "quota_reset_at": reset_at_utc,
+                "quota_reset_ist": reset_ist,
+                "error": redact_secrets(str(qe)),
+            }
+
         run_ctx: Dict[str, Any] = {
             "run_id": task.run_id,
             "run_dir": task.run_dir,
             "agent_dir": agent_dir,
+            "user_id": user_id,
             "planned_clips": scenes_to_generate,
             "planned_durations": planned_durations,
             "total_plan_scenes": len(scenes),
@@ -257,6 +291,10 @@ class VideoGenAgent(BaseAgent):
         try:
             engine.prepare(run_ctx=run_ctx, character=character)
             _safe_append_event(task.run_dir, "video_gen_prepared", {"provider": engine.name})
+        except LLMQuotaExhaustedError as qe:
+            q_info = _extract_quota_info(qe)
+            _safe_append_event(task.run_dir, "video_gen_waiting_for_quota", q_info)
+            return _quota_pause_result(q_info)
         except Exception as e:
             err_msg = f"Engine prepare failed ({engine.name}): {e}"
             _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
@@ -265,6 +303,9 @@ class VideoGenAgent(BaseAgent):
         # 4. Generate clips for each scene (resumable; up to 2 parallel for ai_code on >=2 CPUs)
         retries = ENGINE_RETRIES.get(engine.name, MAX_SCENE_RETRIES)
         event_lock = threading.Lock()
+        quota_event = threading.Event()
+        quota_lock = threading.Lock()
+        quota_info: Dict[str, Any] = {}
         records_by_idx: Dict[int, Dict[str, Any]] = {}
         pending_items: List[Tuple[int, Dict[str, Any]]] = []
 
@@ -332,7 +373,21 @@ class VideoGenAgent(BaseAgent):
             else:
                 pending_items.append((idx, item))
 
+        def _record_quota_hit(qe: LLMQuotaExhaustedError, scene_id: Any) -> None:
+            q_info = _extract_quota_info(qe)
+            with quota_lock:
+                if not quota_event.is_set():
+                    quota_info.update(q_info)
+                    quota_event.set()
+                    _locked_event("video_gen_waiting_for_quota", {
+                        "scene_id": scene_id,
+                        **q_info,
+                    })
+
         def _generate_one(idx: int, item: Dict[str, Any]) -> Tuple[int, Optional[Dict[str, Any]], Optional[str], Optional[Exception]]:
+            if quota_event.is_set():
+                return idx, None, None, None
+
             scene = item["scene"]
             scene_id = item["scene_id"]
             out_clip_path = item["out_clip_path"]
@@ -345,6 +400,8 @@ class VideoGenAgent(BaseAgent):
 
             last_err: Optional[Exception] = None
             for attempt in range(1 + retries):
+                if quota_event.is_set():
+                    return idx, None, None, None
                 try:
                     engine.generate(
                         scene=scene,
@@ -399,6 +456,9 @@ class VideoGenAgent(BaseAgent):
 
                     _locked_event("video_gen_clip_created", event_data)
                     return idx, clip_record, None, None
+                except LLMQuotaExhaustedError as qe:
+                    _record_quota_hit(qe, scene_id)
+                    return idx, None, str(qe), qe
                 except Exception as ex:
                     last_err = ex
                     _locked_event("video_gen_clip_attempt_failed", {
@@ -434,8 +494,10 @@ class VideoGenAgent(BaseAgent):
                     r_idx, clip_record, err_msg, last_err = fut.result()
                     if clip_record is not None:
                         records_by_idx[r_idx] = clip_record
-                    else:
+                    elif err_msg is not None or last_err is not None:
                         failures.append((orig_idx, orig_item["scene_id"], err_msg or "unknown error", last_err))
+            if quota_event.is_set():
+                return _quota_pause_result(quota_info)
             if failures:
                 failures.sort(key=lambda x: x[0])
                 _f_idx, failed_scene_id, err_msg, last_err = failures[0]
@@ -447,6 +509,8 @@ class VideoGenAgent(BaseAgent):
         else:
             for idx, item in pending_items:
                 r_idx, clip_record, err_msg, last_err = _generate_one(idx, item)
+                if quota_event.is_set():
+                    return _quota_pause_result(quota_info)
                 if clip_record is not None:
                     records_by_idx[r_idx] = clip_record
                 else:

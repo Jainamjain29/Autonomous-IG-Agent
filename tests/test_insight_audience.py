@@ -69,16 +69,12 @@ class AudienceTaxonomyTests(unittest.TestCase):
         self.assertIn("unknown", taxonomy["sentiment"])
         self.assertIn("positive", taxonomy["sentiment"])
 
-    @mock.patch("google.generativeai.GenerativeModel")
-    @mock.patch("google.generativeai.configure")
-    def test_taxonomy_fallbacks_unknown_and_other(self, mock_configure, mock_model_cls):
+    @mock.patch("core.llm.complete")
+    def test_taxonomy_fallbacks_unknown_and_other(self, mock_complete):
         """Values outside taxonomy fallback to unknown (sentiment) and other (category)."""
-        mock_model = mock.MagicMock()
-        mock_model_cls.return_value = mock_model
+        from core.llm import LLMResponse
 
-        # Mock Gemini response with invalid category and sentiment
-        mock_response = mock.MagicMock()
-        mock_response.text = json.dumps([
+        items = [
             {
                 "id": 101,
                 "category": "INVALID_CAT",
@@ -97,15 +93,30 @@ class AudienceTaxonomyTests(unittest.TestCase):
                 "needs_reply_reason": "Spam reason",
                 "theme": "Promo",
             },
-        ])
-        mock_model.generate_content.return_value = mock_response
+        ]
+        mock_complete.return_value = LLMResponse(
+            text=json.dumps(items),
+            data=items,
+            provider="fake",
+            model="test-insight-model",
+            tokens_in=15,
+            tokens_out=30,
+            cost_usd=0.0,
+            latency_ms=4,
+        )
 
         comments = [
             {"id": 101, "text": "How do I install this?"},
             {"id": 102, "text": "Follow for crypto signals!"},
         ]
-        results = classify_comments_batch(comments, api_key="mock_key")
+        results = classify_comments_batch(comments, user_id="user_abc")
         self.assertEqual(len(results), 2)
+
+        mock_complete.assert_called_once()
+        kwargs = mock_complete.call_args.kwargs
+        self.assertEqual(kwargs["agent"], "insight")
+        self.assertEqual(kwargs["user_id"], "user_abc")
+        self.assertNotIn("model", kwargs)
 
         # 101 fallback check
         r101 = next(r for r in results if r["id"] == 101)
@@ -119,6 +130,91 @@ class AudienceTaxonomyTests(unittest.TestCase):
         self.assertEqual(r102["category"], "spam")
         self.assertFalse(r102["needs_reply"])
         self.assertIsNone(r102["needs_reply_reason"])
+
+    @mock.patch("core.llm.complete")
+    def test_invalid_json_falls_back_to_other_and_unknown(self, mock_complete):
+        from core.llm import LLMResponse
+
+        mock_complete.return_value = LLMResponse(
+            text="not valid json [",
+            data=None,
+            provider="fake",
+            model="test-insight-model",
+            tokens_in=5,
+            tokens_out=5,
+            cost_usd=0.0,
+            latency_ms=2,
+        )
+
+        results = classify_comments_batch([{"id": 55, "text": "Hi"}])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["category"], "other")
+        self.assertEqual(results[0]["sentiment"], "unknown")
+        self.assertEqual(results[0]["confidence"], 0.0)
+        self.assertFalse(results[0]["needs_reply"])
+
+    def test_audience_module_does_not_import_google_generativeai(self):
+        import pathlib
+
+        src = pathlib.Path(__file__).resolve().parent.parent / "insight" / "audience.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertNotIn("import google.generativeai", text)
+        self.assertNotIn("from google.generativeai", text)
+
+    @mock.patch("core.llm.complete")
+    def test_tag_unlabelled_comments_forwards_user_id_and_handles_error(self, mock_complete):
+        from core.llm import LLMError, LLMResponse
+
+        now = datetime.now(UTC)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "aud_llm.db")
+            engine = make_engine(sqlite_url(db_path))
+            upgrade_db(engine)
+
+            with session_factory(engine)() as session:
+                acc = Account(id=1, platform="instagram", platform_account_id="1784", handle="streamovate", connected_at=now)
+                session.add(acc)
+                session.flush()
+                pub = Publication(id=1, account_id=1, platform="instagram", platform_post_id="p1", media_type="VIDEO", published_at=now)
+                session.add(pub)
+                session.flush()
+                c1 = Comment(id=1, platform="instagram", publication_id=1, platform_comment_id="c1", text="How?", is_own_account=False, created_at=now)
+                session.add(c1)
+                session.commit()
+
+                mock_complete.side_effect = LLMError("Provider unavailable")
+                tagged = tag_unlabelled_comments(session, user_id="tenant_7")
+                self.assertEqual(tagged, 0)
+                self.assertEqual(mock_complete.call_args.kwargs["agent"], "insight")
+                self.assertEqual(mock_complete.call_args.kwargs["user_id"], "tenant_7")
+                self.assertNotIn("model", mock_complete.call_args.kwargs)
+
+                items = [{
+                    "id": 1,
+                    "category": "question",
+                    "sentiment": "neutral",
+                    "confidence": 0.9,
+                    "needs_reply": True,
+                    "needs_reply_reason": "Viewer question",
+                    "theme": "Setup",
+                }]
+                mock_complete.side_effect = None
+                mock_complete.return_value = LLMResponse(
+                    text=json.dumps(items),
+                    data=items,
+                    provider="openai_compat",
+                    model="gpt-4o-mini",
+                    tokens_in=10,
+                    tokens_out=10,
+                    cost_usd=0.0,
+                    latency_ms=3,
+                )
+                tagged = tag_unlabelled_comments(session, user_id="tenant_7")
+                self.assertEqual(tagged, 1)
+                lbl = session.scalar(select(CommentLabel).filter_by(comment_id=1))
+                self.assertEqual(lbl.model, "gpt-4o-mini")
+
+            engine.dispose()
 
 
 class InstagramCommentsAdapterTests(unittest.TestCase):

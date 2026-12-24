@@ -34,7 +34,8 @@ agents:
     model: gemini-3-flash-preview
     temperature: 0.4
     timeout_s: 180
-    max_tokens: 16000
+    max_tokens: 32000
+    thinking_level: low
     video_engine: ai_code
     google_video_model: gemini-omni-1.2-flash
     google_video_resolution: 720p
@@ -46,7 +47,8 @@ agents:
       model: gemini-3.5-flash
       temperature: 0.4
       timeout_s: 180
-      max_tokens: 16000
+      max_tokens: 32000
+      thinking_level: low
 
   sync_merge:
     provider: gemini

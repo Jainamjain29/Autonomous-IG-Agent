@@ -835,6 +835,116 @@ class TestVideoGenAgent(unittest.TestCase):
         self.assertEqual(ev_data["layout_violations"], ["t=50%: > 4 words"])
         self.assertEqual(ev_data["layout_check"], layout_payload)
 
+    def test_quota_exhausted_pauses_run_keeps_finished_clips_and_stops_parallel_siblings(self):
+        """Prompt 4 Item 1: LLMQuotaExhaustedError pauses with waiting_for_quota, keeps clips, stops siblings."""
+        import threading
+        from core.llm.providers import LLMQuotaExhaustedError
+
+        scenes = [
+            {"id": "q1", "visual_prompt": "One", "narration": "First scene text", "duration_hint_s": 3.0},
+            {"id": "q2", "visual_prompt": "Two", "narration": "Second scene text", "duration_hint_s": 3.0},
+            {"id": "q3", "visual_prompt": "Three", "narration": "Third scene text", "duration_hint_s": 3.0},
+            {"id": "q4", "visual_prompt": "Four", "narration": "Fourth scene text", "duration_hint_s": 3.0},
+        ]
+        task = self._setup_run(scenes=scenes, provider=None, video_engine="ai_code")
+
+        # Pre-create q1 as an existing finished valid clip on disk
+        clips_dir = Path(task.run_dir) / "video_gen" / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        q1_clip = clips_dir / "scene_q1.mp4"
+        make_tiny_mp4(q1_clip, w=1080, h=1920, seconds=2.0)
+
+        call_counts = {}
+        count_lock = threading.Lock()
+        q2_failed = threading.Event()
+
+        class QuotaFakeAICode(VideoProvider):
+            def __init__(self):
+                super().__init__(name="ai_code")
+                self.seen_user_id = None
+
+            def prepare(self, run_ctx, character):
+                self.seen_user_id = run_ctx.get("user_id")
+
+            def generate(self, scene, character, out_path, target=None):
+                sid = scene["id"]
+                with count_lock:
+                    call_counts[sid] = call_counts.get(sid, 0) + 1
+                if sid == "q2":
+                    q2_failed.set()
+                    raise LLMQuotaExhaustedError(
+                        "Daily quota hit for key AQ.FakeSecretKey1234567890abcdef",
+                        retry_after_s=3600.0,
+                        is_daily_quota=True,
+                        reset_at_utc="2026-12-24T11:45:00+00:00",
+                        reset_ist="24 Dec 2026, 5:15 PM IST",
+                        model="gemini-3-flash-preview",
+                    )
+                q2_failed.wait(timeout=1.0)
+                raise LLMQuotaExhaustedError(
+                    "Should not be reached by queued siblings",
+                    retry_after_s=3600.0,
+                    is_daily_quota=True,
+                    reset_at_utc="2026-12-24T11:45:00+00:00",
+                    reset_ist="24 Dec 2026, 5:15 PM IST",
+                    model="gemini-3-flash-preview",
+                )
+
+        task.user_id = "tenant_q"
+        engine = QuotaFakeAICode()
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=engine), \
+             mock.patch("agents.video_gen.agent.os.cpu_count", return_value=4), \
+             mock.patch("agents.video_gen.agent.probe_video", return_value=(2.0, 1080, 1920)):
+            res = VideoGenAgent().run(task)
+
+        self.assertEqual(engine.seen_user_id, "tenant_q")
+        self.assertEqual(res.status, "waiting_for_quota")
+        self.assertIn("24 Dec 2026, 5:15 PM IST", res.summary)
+        self.assertEqual(res.meta.get("quota_reset_at"), "2026-12-24T11:45:00+00:00")
+        self.assertEqual(res.meta.get("quota_reset_ist"), "24 Dec 2026, 5:15 PM IST")
+        self.assertNotIn("AQ.FakeSecretKey1234567890abcdef", res.error or "")
+        # Existing finished clip kept on disk
+        self.assertTrue(q1_clip.is_file())
+        # Queued scene q4 was skipped without invoking generate()
+        self.assertEqual(call_counts.get("q4", 0), 0)
+        # q2 was NOT retried
+        self.assertEqual(call_counts.get("q2", 0), 1)
+
+    def test_quota_exhausted_in_prepare_pauses_run(self):
+        """Prompt 4 Item 1: LLMQuotaExhaustedError during prepare() returns waiting_for_quota."""
+        from core.llm.providers import LLMQuotaExhaustedError
+
+        scenes = [
+            {"id": "p1", "visual_prompt": "One", "narration": "Scene one text", "duration_hint_s": 3.0},
+        ]
+        task = self._setup_run(scenes=scenes, provider=None, video_engine="ai_code")
+
+        class PrepareQuotaFail(VideoProvider):
+            def __init__(self):
+                super().__init__(name="ai_code")
+
+            def prepare(self, run_ctx, character):
+                raise LLMQuotaExhaustedError(
+                    "Daily quota reached during design kit",
+                    retry_after_s=3600.0,
+                    is_daily_quota=True,
+                    reset_at_utc="2026-12-24T14:00:00+00:00",
+                    reset_ist="24 Dec 2026, 7:30 PM IST",
+                )
+
+            def generate(self, scene, character, out_path, target=None):
+                raise AssertionError("generate() should not be called after prepare quota error")
+
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=PrepareQuotaFail()):
+            res = VideoGenAgent().run(task)
+
+        self.assertEqual(res.status, "waiting_for_quota")
+        self.assertEqual(res.meta.get("quota_reset_at"), "2026-12-24T14:00:00+00:00")
+        self.assertEqual(res.meta.get("quota_reset_ist"), "24 Dec 2026, 7:30 PM IST")
+        self.assertIn("7:30 PM IST", res.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - fallback uses ffmpeg
     ImageStat = None  # type: ignore[assignment]
 
 from core.llm import complete
+from core.llm.providers import LLMQuotaExhaustedError
 from agents.video_gen.defaults import (
     DEFAULT_CLIP_DURATION_S,
     DEFAULT_FPS,
@@ -1227,6 +1228,7 @@ class AICodeProvider(VideoProvider):
         self.last_scene_models: Dict[Any, str] = {}
         self.last_scene_layout: Dict[Any, Dict[str, Any]] = {}
         self._timings_lock = threading.Lock()
+        self._user_id: str = "local"
 
     def _extract_viewbox(self, svg_text: str) -> str:
         """Extract viewBox from SVG markup if available, otherwise return default."""
@@ -1237,6 +1239,7 @@ class AICodeProvider(VideoProvider):
 
     def prepare(self, run_ctx: Dict[str, Any], character: CharacterModel) -> None:
         """Prepare design kit and (only when requested) character slot content once per run."""
+        self._user_id = str(run_ctx.get("user_id") or "").strip() or "local"
         run_dir = Path(run_ctx["run_dir"])
         self.agent_dir = Path(run_ctx.get("agent_dir") or (run_dir / "video_gen"))
         self.agent_dir.mkdir(parents=True, exist_ok=True)
@@ -1278,6 +1281,7 @@ class AICodeProvider(VideoProvider):
                     {"role": "user", "content": user_content},
                 ],
                 json_schema=DESIGN_KIT_NO_SVG_SCHEMA,
+                user_id=self._user_id,
             )
             kit_data = resp.data if isinstance(resp.data, dict) else json.loads(resp.text)
             kit_data = _normalize_design_kit(kit_data)
@@ -1337,6 +1341,7 @@ class AICodeProvider(VideoProvider):
                     {"role": "user", "content": user_content},
                 ],
                 json_schema=DESIGN_KIT_NO_SVG_SCHEMA,
+                user_id=self._user_id,
             )
             kit_data = resp.data if isinstance(resp.data, dict) else json.loads(resp.text)
             kit_data = _normalize_design_kit(kit_data)
@@ -1387,6 +1392,7 @@ class AICodeProvider(VideoProvider):
             agent="video_gen",
             messages=messages,
             json_schema=DESIGN_KIT_SCHEMA,
+            user_id=self._user_id,
         )
         kit_data = resp.data if isinstance(resp.data, dict) else json.loads(resp.text)
         svg_candidate = kit_data.get("character_svg", "")
@@ -1410,6 +1416,7 @@ class AICodeProvider(VideoProvider):
                 agent="video_gen",
                 messages=retry_messages,
                 json_schema=DESIGN_KIT_SCHEMA,
+                user_id=self._user_id,
             )
             kit_data = resp2.data if isinstance(resp2.data, dict) else json.loads(resp2.text)
             svg_candidate = kit_data.get("character_svg", "")
@@ -1454,6 +1461,8 @@ class AICodeProvider(VideoProvider):
         scenes_dir.mkdir(parents=True, exist_ok=True)
         html_file = scenes_dir / f"{safe_id}.html"
 
+        call_user_id = str(target.get("user_id") or self._user_id or "local").strip() or "local"
+
         # Generate HTML with retry feedback
         self._generate_html_with_retry(
             scene=scene,
@@ -1464,6 +1473,7 @@ class AICodeProvider(VideoProvider):
             html_file=html_file,
             out_path=out_path,
             fps=fps,
+            user_id=call_user_id,
         )
 
         # Probe the rendered MP4
@@ -1488,8 +1498,10 @@ class AICodeProvider(VideoProvider):
         html_file: Path,
         out_path: Path,
         fps: int,
+        user_id: Optional[str] = None,
     ) -> str:
         """Invoke LLM for HTML animation code; replace/strip {{CHARACTER}}; test render; retry once on error."""
+        effective_user_id = str(user_id or self._user_id or "local").strip() or "local"
         scene_id = scene.get("id", 1)
         want_character = has_requested_character(character)
         slot_content = self.character_slot_content if want_character else ""
@@ -1591,6 +1603,7 @@ class AICodeProvider(VideoProvider):
                 agent="video_gen",
                 messages=msgs,
                 json_schema=SCENE_HTML_SCHEMA,
+                user_id=effective_user_id,
             )
             llm_time_s += time.perf_counter() - t_start
             data = response.data if isinstance(response.data, dict) else json.loads(response.text)
@@ -1742,6 +1755,8 @@ class AICodeProvider(VideoProvider):
                 )
                 render_time_s += time.perf_counter() - tr0
                 return rendered_html
+            except LLMQuotaExhaustedError:
+                raise
             except Exception as first_err:
                 render_time_s += time.perf_counter() - tr0
                 err_msg = str(first_err)

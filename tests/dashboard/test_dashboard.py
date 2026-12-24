@@ -818,6 +818,136 @@ class TestDashboardAppTest(unittest.TestCase):
         titles = [t.value for t in at.title]
         self.assertTrue(any("AI Model & Gateway Settings" in t for t in titles))
 
+    def test_ai_settings_plain_providers_autofill_thinking_and_social_accounts(self) -> None:
+        plaintext_secret = "EAAG_SUPER_SECRET_TOKEN_XYZ_9876"
+        fake_social_status = {
+            "platform": "instagram",
+            "configured": True,
+            "account_id": "17841400999888777",
+            "expires_at": "2027-02-01T00:00:00Z",
+            "last4": "9876",
+            "source": "saved",
+            "updated_at": "2026-12-24T00:00:00Z",
+            "metadata": {},
+        }
+        fake_eff = {
+            "provider": "openai_compat",
+            "model": "gpt-4o-mini",
+            "base_url": "https://api.openai.com/v1",
+            "api_key_env": "OPENAI_API_KEY",
+            "temperature": 0.7,
+            "timeout_s": 30,
+            "backup": {
+                "provider": "gemini",
+                "model": "gemini-2.5-flash-lite",
+                "api_key_env": "GEMINI_API_KEY",
+                "temperature": 0.7,
+                "timeout_s": 30,
+            },
+            "sources": {"backup": {}},
+        }
+        with patch("core.settings.crypto.get_master_key", return_value=b"k" * 32), \
+             patch("core.settings.service.get_effective_config", return_value=fake_eff), \
+             patch("core.settings.service.get_api_key_status", return_value={"status": "missing", "last4": None, "updated_at": None}), \
+             patch("core.settings.service.get_social_account_status", return_value=fake_social_status), \
+             patch("core.settings.service.set_social_account", return_value=fake_social_status) as mock_set_social, \
+             patch("core.settings.service.get_social_account", side_effect=AssertionError("UI must never decrypt social token")):
+            at = AppTest.from_file(APP_PATH, default_timeout=20)
+            at.run()
+            at.sidebar.radio[0].set_value("AI Settings").run()
+            self.assertEqual(len(at.exception), 0)
+
+            # Plain provider choices only (no raw openai_compat)
+            prov_sb = self._selectbox_by_label(at, "Provider [")
+            self.assertEqual(
+                prov_sb.options,
+                ["Gemini", "ChatGPT (OpenAI)", "DeepSeek", "Claude", "Groq", "Custom"],
+            )
+            self.assertNotIn("openai_compat", prov_sb.options)
+            self.assertEqual(prov_sb.value, "ChatGPT (OpenAI)")
+
+            # Auto-fill base URL and key env when switching to DeepSeek
+            prov_sb.select("DeepSeek").run()
+            self.assertEqual(len(at.exception), 0)
+            ti_by_key = {ti.key: ti for ti in at.text_input}
+            self.assertEqual(ti_by_key["content_p_base_url"].value, "https://api.deepseek.com/v1")
+            self.assertEqual(ti_by_key["content_p_key_env"].value, "DEEPSEEK_API_KEY")
+
+            # Auto-fill base URL and key env when switching to Claude
+            self._selectbox_by_label(at, "Provider [").select("Claude").run()
+            self.assertEqual(len(at.exception), 0)
+            ti_by_key = {ti.key: ti for ti in at.text_input}
+            self.assertEqual(ti_by_key["content_p_base_url"].value, "https://api.anthropic.com/v1")
+            self.assertEqual(ti_by_key["content_p_key_env"].value, "ANTHROPIC_API_KEY")
+
+            # Thinking level dropdown options present for primary and backup
+            thinking_sb = self._selectbox_by_label(at, "Thinking Level [")
+            self.assertEqual(
+                thinking_sb.options,
+                ["Default / unset", "minimal", "low", "medium", "high", "xhigh"],
+            )
+            backup_thinking_sb = self._selectbox_by_label(at, "Backup Thinking Level [")
+            self.assertEqual(
+                backup_thinking_sb.options,
+                ["Default / unset", "minimal", "low", "medium", "high", "xhigh"],
+            )
+
+            # Test buttons and Backup section intact
+            self._button_by_label(at, "Test Primary")
+            self._button_by_label(at, "Test Backup")
+            self._selectbox_by_label(at, "Backup Provider [")
+            self._button_by_label(at, "Load")
+
+            # Encrypted Social Accounts section shows masked status and never plaintext token
+            all_text = self._collect_all_text(at)
+            self.assertIn("17841400999888777", all_text)
+            self.assertIn("...9876", all_text)
+            self.assertNotIn(plaintext_secret, all_text)
+            ti_by_key = {ti.key: ti for ti in at.text_input}
+            self.assertEqual(ti_by_key["social_ig_access_token"].value, "")
+            self.assertEqual(ti_by_key["social_ig_access_token"].proto.type, 1)  # password input
+
+            # Saving Instagram account calls set_social_account
+            ti_by_key["social_ig_access_token"].set_value(plaintext_secret).run()
+            self._button_by_label(at, "Save Instagram Account").click().run()
+            self.assertEqual(len(at.exception), 0)
+            mock_set_social.assert_called_once_with(
+                "instagram",
+                "17841400999888777",
+                plaintext_secret,
+                expires_at="2027-02-01T00:00:00Z",
+                user_id="local",
+            )
+
+    def test_runs_page_waiting_for_quota_shows_ist_reset_and_enables_resume(self) -> None:
+        run_id = _seed_run(self.runs_dir, status="WAITING_FOR_QUOTA", qc_passed=False, worker_pid=None)
+        run_dir = get_run_dir(run_id, base_dir=self.runs_dir)
+        meta = load_run(run_dir)
+        meta["quota_reset_at"] = "2026-12-25T08:00:00+00:00"
+        meta["quota_reset_ist"] = "25 Dec 2026, 01:30 PM IST"
+        save_run(run_dir, meta)
+
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        warnings = "\n".join(w.value for w in at.warning)
+        self.assertIn("waiting for API quota", warnings)
+        self.assertIn("25 Dec 2026, 01:30 PM IST", warnings)
+        self.assertFalse(self._button_by_label(at, "Resume").disabled)
+
+        # Fallback when only quota_reset_at is present (formats in IST via format_ist_12h)
+        meta.pop("quota_reset_ist", None)
+        save_run(run_dir, meta)
+        at2 = AppTest.from_file(APP_PATH, default_timeout=15)
+        at2.run()
+        at2.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at2.exception), 0)
+        warnings2 = "\n".join(w.value for w in at2.warning)
+        self.assertIn("01:30 PM IST, 25 Dec 2026", warnings2)
+        self.assertFalse(self._button_by_label(at2, "Resume").disabled)
+
 
 if __name__ == "__main__":
     unittest.main()
