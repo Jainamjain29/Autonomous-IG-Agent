@@ -8,6 +8,7 @@ import type { Session, User } from '@supabase/supabase-js';
 const mockState = vi.hoisted(() => ({
   session: null as Session | null,
   signInWithPassword: vi.fn(),
+  signInWithOAuth: vi.fn(),
   signUp: vi.fn(),
   signOut: vi.fn(),
   resetPasswordForEmail: vi.fn(),
@@ -101,6 +102,7 @@ vi.mock('../lib/supabase', () => ({
         data: { subscription: { unsubscribe: vi.fn() } },
       })),
       signInWithPassword: (...args: unknown[]) => mockState.signInWithPassword(...args),
+      signInWithOAuth: (...args: unknown[]) => mockState.signInWithOAuth(...args),
       signUp: (...args: unknown[]) => mockState.signUp(...args),
       signOut: (...args: unknown[]) => mockState.signOut(...args),
       resetPasswordForEmail: (...args: unknown[]) => mockState.resetPasswordForEmail(...args),

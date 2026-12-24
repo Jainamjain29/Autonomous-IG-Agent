@@ -1,19 +1,24 @@
 import { useState, type FormEvent } from 'react';
-import { Link, Navigate, useNavigate } from 'react-router-dom';
-import { APP_NAME } from '../config';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { APP_NAME, GOOGLE_LOGIN_ENABLED } from '../config';
 import { useAuth } from '../lib/auth';
-import { formatAuthError } from '../lib/authErrors';
+import { formatAuthError, readOAuthErrorFromUrl } from '../lib/authErrors';
 import { AuthLayout } from '../components/AuthLayout';
+import { IconGoogle } from '../components/Icons';
 import { ErrorBanner } from '../components/StateBlocks';
 
 export function LoginPage() {
-  const { user, signIn } = useAuth();
+  const { user, signIn, signInWithGoogle } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(() =>
+    readOAuthErrorFromUrl(location.search, location.hash),
+  );
   const [submitting, setSubmitting] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
 
   if (user) {
     return <Navigate to="/" replace />;
@@ -34,6 +39,17 @@ export function LoginPage() {
       setError(formatAuthError(err));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleGoogle = async () => {
+    setError('');
+    setGoogleLoading(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setError(formatAuthError(err));
+      setGoogleLoading(false);
     }
   };
 
@@ -93,10 +109,28 @@ export function LoginPage() {
           id="login-submit"
           type="submit"
           className="btn btn-primary btn-full"
-          disabled={submitting}
+          disabled={submitting || googleLoading}
         >
           {submitting ? 'Logging in…' : 'Log in'}
         </button>
+
+        {GOOGLE_LOGIN_ENABLED && (
+          <>
+            <div className="auth-divider" aria-hidden="true">
+              <span>or</span>
+            </div>
+            <button
+              id="login-google"
+              type="button"
+              className="btn btn-google btn-full"
+              onClick={handleGoogle}
+              disabled={submitting || googleLoading}
+            >
+              <IconGoogle />
+              <span>{googleLoading ? 'Connecting to Google…' : 'Continue with Google'}</span>
+            </button>
+          </>
+        )}
       </form>
     </AuthLayout>
   );

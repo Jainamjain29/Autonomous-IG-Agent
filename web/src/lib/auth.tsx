@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
+import { AUTH_CALLBACK_PATH } from '../config';
 import { supabase } from './supabase';
 
 interface AuthContextValue {
@@ -17,6 +18,7 @@ interface AuthContextValue {
   isRecovery: boolean;
   signUp: (email: string, password: string, displayName: string) => Promise<{ needsEmailConfirmation: boolean }>;
   signIn: (email: string, password: string) => Promise<void>;
+  signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   requestPasswordReset: (email: string) => Promise<void>;
   updatePassword: (newPassword: string) => Promise<void>;
@@ -85,6 +87,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (error) throw error;
   }, []);
 
+  const signInWithGoogle = useCallback(async () => {
+    const redirectTo = `${window.location.origin}${AUTH_CALLBACK_PATH}`;
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo,
+        queryParams: { prompt: 'select_account' },
+      },
+    });
+    if (error) throw error;
+  }, []);
+
   const signOut = useCallback(async () => {
     const { error } = await supabase.auth.signOut();
     if (error) throw error;
@@ -115,12 +129,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isRecovery,
       signUp,
       signIn,
+      signInWithGoogle,
       signOut,
       requestPasswordReset,
       updatePassword,
       clearRecovery,
     }),
-    [session, loading, isRecovery, signUp, signIn, signOut, requestPasswordReset, updatePassword, clearRecovery],
+    [session, loading, isRecovery, signUp, signIn, signInWithGoogle, signOut, requestPasswordReset, updatePassword, clearRecovery],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
