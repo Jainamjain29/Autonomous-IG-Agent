@@ -16,8 +16,15 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from urllib.parse import urlparse
+
 import requests
 from core.env import load_project_env
+from core.llm.url_safety import (
+    UnsafeURLError,
+    is_builtin_catalog_url,
+    validate_custom_base_url,
+)
 
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"([?&]key=)[^&\s]+"), r"\1***REDACTED***"),
@@ -448,6 +455,9 @@ def _call_anthropic_rest(
     """Execute REST call to Anthropic's native Messages API (/v1/messages)."""
     load_project_env()
     url_base = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+    is_custom = not is_builtin_catalog_url(url_base)
+    if is_custom:
+        url_base = validate_custom_base_url(url_base).rstrip("/")
     if url_base.endswith("/messages"):
         url = url_base
     elif url_base.endswith("/v1"):
@@ -490,13 +500,18 @@ def _call_anthropic_rest(
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
 
+    post_kwargs: Dict[str, Any] = {"json": payload, "headers": headers, "timeout": timeout_s}
+    if is_custom:
+        post_kwargs["allow_redirects"] = False
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout_s)
+        resp = requests.post(url, **post_kwargs)
     except (requests.Timeout, requests.ConnectionError) as e:
         raise RetryableLLMError(
             redact_secrets(f"Anthropic connection/timeout error: {e}", secrets)
         ) from None
 
+    if is_custom and 300 <= getattr(resp, "status_code", 0) < 400:
+        raise UnsafeURLError("Redirects are not allowed for custom provider URLs.")
     if resp.status_code == 429:
         _raise_rate_limit_error("Anthropic", resp, model=model, secrets=secrets)
     if resp.status_code >= 500:
@@ -551,7 +566,8 @@ def _call_openai_compat_rest(
         if api_key is None
         else "https://api.openai.com/v1"
     )
-    if "api.anthropic.com" in url_base.lower():
+    parsed_host = (urlparse(url_base).hostname or "").lower().rstrip(".")
+    if is_builtin_catalog_url(url_base) and parsed_host == "api.anthropic.com":
         return _call_anthropic_rest(
             model=model,
             messages=messages,
@@ -562,6 +578,10 @@ def _call_openai_compat_rest(
             api_key=api_key,
             max_tokens=max_tokens,
         )
+
+    is_custom = not is_builtin_catalog_url(url_base)
+    if is_custom:
+        url_base = validate_custom_base_url(url_base)
 
     load_project_env()
     url = f"{url_base.rstrip('/')}/chat/completions"
@@ -584,12 +604,18 @@ def _call_openai_compat_rest(
     if expect_json:
         payload["response_format"] = {"type": "json_object"}
 
+    post_kwargs: Dict[str, Any] = {"json": payload, "headers": headers, "timeout": timeout_s}
+    if is_custom:
+        post_kwargs["allow_redirects"] = False
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout_s)
+        resp = requests.post(url, **post_kwargs)
     except (requests.Timeout, requests.ConnectionError) as e:
         raise RetryableLLMError(
             redact_secrets(f"OpenAI-compat connection/timeout error: {e}", secrets)
         ) from None
+
+    if is_custom and 300 <= getattr(resp, "status_code", 0) < 400:
+        raise UnsafeURLError("Redirects are not allowed for custom provider URLs.")
 
     # Fallback once if provider rejects response_format
     if (
@@ -599,12 +625,17 @@ def _call_openai_compat_rest(
     ):
         payload_no_rf = dict(payload)
         payload_no_rf.pop("response_format", None)
+        retry_kwargs: Dict[str, Any] = {"json": payload_no_rf, "headers": headers, "timeout": timeout_s}
+        if is_custom:
+            retry_kwargs["allow_redirects"] = False
         try:
-            resp = requests.post(url, json=payload_no_rf, headers=headers, timeout=timeout_s)
+            resp = requests.post(url, **retry_kwargs)
         except (requests.Timeout, requests.ConnectionError) as e:
             raise RetryableLLMError(
                 redact_secrets(f"OpenAI-compat connection/timeout error: {e}", secrets)
             ) from None
+        if is_custom and 300 <= getattr(resp, "status_code", 0) < 400:
+            raise UnsafeURLError("Redirects are not allowed for custom provider URLs.")
 
     if resp.status_code == 429:
         _raise_rate_limit_error("OpenAI-compat", resp, model=model, secrets=secrets)

@@ -13,13 +13,15 @@ import {
   IconPlus,
   IconSliders,
   IconSun,
+  IconUsers,
 } from './Icons';
 
 const NAV_ITEMS = [
-  { to: '/', label: 'Home', end: true, Icon: IconHome },
-  { to: '/create', label: 'Create', end: false, Icon: IconPlus },
-  { to: '/settings', label: 'AI Settings', end: false, Icon: IconSliders },
-  { to: '/accounts', label: 'Accounts', end: false, Icon: IconLink },
+  { to: '/', label: 'Home', shortLabel: 'Home', end: true, Icon: IconHome },
+  { to: '/create', label: 'Create', shortLabel: 'Create', end: false, Icon: IconPlus },
+  { to: '/characters', label: 'Characters', shortLabel: 'Cast', end: false, Icon: IconUsers },
+  { to: '/settings', label: 'AI Settings', shortLabel: 'AI', end: false, Icon: IconSliders },
+  { to: '/accounts', label: 'Accounts', shortLabel: 'Links', end: false, Icon: IconLink },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -131,16 +133,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         {children}
       </main>
 
-      <nav className="bottom-nav" aria-label="Mobile navigation">
-        {NAV_ITEMS.map(({ to, label, end, Icon }) => (
+      <nav className="bottom-nav bottom-nav-5" aria-label="Mobile navigation">
+        {NAV_ITEMS.map(({ to, label, shortLabel, end, Icon }) => (
           <NavLink
             key={to}
             to={to}
             end={end}
+            aria-label={label}
             className={({ isActive }) => `bottom-nav-link${isActive ? ' active' : ''}`}
           >
             <Icon />
-            <span>{label}</span>
+            <span>{shortLabel}</span>
           </NavLink>
         ))}
       </nav>

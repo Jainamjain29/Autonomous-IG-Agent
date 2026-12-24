@@ -29,6 +29,17 @@ PLAN_JSON_SCHEMA: Dict[str, Any] = {
                     "narration": {"type": "string"},
                     "visual_prompt": {"type": "string"},
                     "duration_hint_s": {"type": "number"},
+                    "characters": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "image_label"],
+                            "properties": {
+                                "id": {"type": "string"},
+                                "image_label": {"type": "string"},
+                            },
+                        },
+                    },
                 },
             },
         },

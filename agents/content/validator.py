@@ -226,11 +226,166 @@ def check_character_in_visual_prompts(scenes: List[Dict[str, Any]], character_de
     return True, ""
 
 
+MAX_CHARACTERS_PER_SCENE: int = 3
+
+
+def _extract_char_id_and_labels(char: Any) -> Tuple[str, List[str]]:
+    """Extract (id, [label, ...]) from a CharacterModel or dict."""
+    if isinstance(char, dict):
+        cid = str(char.get("id") or "").strip()
+        raw_imgs = char.get("images") or []
+        labels = [
+            str(img.get("label") if isinstance(img, dict) else getattr(img, "label", "")).strip()
+            for img in raw_imgs
+        ]
+    else:
+        cid = str(getattr(char, "id", "") or "").strip()
+        labels = [
+            str(getattr(img, "label", "")).strip()
+            for img in (getattr(char, "images", None) or [])
+        ]
+    return cid, [lbl for lbl in labels if lbl]
+
+
+def validate_scene_characters(
+    scenes: List[Dict[str, Any]],
+    available_characters: Optional[List[Any]],
+) -> List[str]:
+    """Validate per-scene character assignments against configured characters and image labels."""
+    errors: List[str] = []
+    char_list = list(available_characters) if available_characters else []
+
+    if not char_list:
+        for idx, scene in enumerate(scenes, start=1):
+            if not isinstance(scene, dict):
+                continue
+            scene_id = scene.get("id", idx)
+            scene_chars = scene.get("characters")
+            if scene_chars is None:
+                continue
+            if not isinstance(scene_chars, list):
+                errors.append(f"Scene {scene_id} field 'characters' must be an array")
+            elif len(scene_chars) > 0:
+                errors.append(
+                    f"Scene {scene_id} assigns characters {scene_chars}, "
+                    f"but no characters are configured for this run."
+                )
+        return errors
+
+    labels_by_id: Dict[str, List[str]] = {}
+    label_lookup_by_id: Dict[str, Dict[str, str]] = {}
+    for char in char_list:
+        cid, labels = _extract_char_id_and_labels(char)
+        if not cid:
+            continue
+        labels_by_id[cid] = labels
+        label_lookup_by_id[cid] = {lbl.lower(): lbl for lbl in labels}
+
+    valid_ids_sorted = sorted(labels_by_id.keys())
+
+    for idx, scene in enumerate(scenes, start=1):
+        if not isinstance(scene, dict):
+            continue
+        scene_id = scene.get("id", idx)
+        scene_chars = scene.get("characters")
+        if scene_chars is None:
+            continue
+        if not isinstance(scene_chars, list):
+            errors.append(f"Scene {scene_id} field 'characters' must be an array")
+            continue
+        if len(scene_chars) > MAX_CHARACTERS_PER_SCENE:
+            errors.append(
+                f"Scene {scene_id} assigns {len(scene_chars)} characters "
+                f"(maximum allowed is {MAX_CHARACTERS_PER_SCENE} per scene)."
+            )
+        seen_ids: set = set()
+        for entry_idx, entry in enumerate(scene_chars, start=1):
+            if not isinstance(entry, dict):
+                errors.append(
+                    f"Scene {scene_id} character entry #{entry_idx} must be an object with 'id' and 'image_label'"
+                )
+                continue
+            cid = str(entry.get("id") or "").strip()
+            if not cid or cid not in labels_by_id:
+                errors.append(
+                    f"Scene {scene_id} references unknown character id '{cid}'. "
+                    f"Valid character IDs: {valid_ids_sorted}"
+                )
+                continue
+            if cid in seen_ids:
+                errors.append(
+                    f"Scene {scene_id} references duplicate character id '{cid}'."
+                )
+            seen_ids.add(cid)
+
+            raw_label = entry.get("image_label")
+            label_str = str(raw_label or "").strip()
+            valid_labels = labels_by_id[cid]
+            lookup = label_lookup_by_id[cid]
+            if valid_labels:
+                if not label_str or label_str.lower() not in lookup:
+                    errors.append(
+                        f"Scene {scene_id} references unknown image_label '{label_str}' for character '{cid}'. "
+                        f"Valid image labels: {valid_labels}"
+                    )
+            else:
+                if label_str:
+                    errors.append(
+                        f"Scene {scene_id} specifies image_label '{label_str}' for character '{cid}', "
+                        f"which has no reference images."
+                    )
+
+    return errors
+
+
+def normalize_scene_characters(
+    scenes: List[Dict[str, Any]],
+    available_characters: Optional[List[Any]],
+) -> None:
+    """Canonicalize image_label casing on valid scene character entries."""
+    char_list = list(available_characters) if available_characters else []
+    if not char_list:
+        for scene in scenes:
+            if isinstance(scene, dict) and "characters" in scene:
+                scene["characters"] = []
+        return
+
+    label_lookup_by_id: Dict[str, Dict[str, str]] = {}
+    for char in char_list:
+        cid, labels = _extract_char_id_and_labels(char)
+        if cid:
+            label_lookup_by_id[cid] = {lbl.lower(): lbl for lbl in labels}
+
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            continue
+        raw_chars = scene.get("characters")
+        if raw_chars is None:
+            scene["characters"] = []
+            continue
+        if not isinstance(raw_chars, list):
+            scene["characters"] = []
+            continue
+        normalized: List[Dict[str, str]] = []
+        for entry in raw_chars:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("id") or "").strip()
+            if cid not in label_lookup_by_id:
+                continue
+            raw_label = str(entry.get("image_label") or "").strip()
+            canonical_label = label_lookup_by_id[cid].get(raw_label.lower(), raw_label)
+            normalized.append({"id": cid, "image_label": canonical_label})
+        scene["characters"] = normalized
+
+
 def validate_plan(
     plan: Any,
     mode: str,
     expected_script: Optional[str] = None,
     character_desc: Optional[str] = None,
+    available_characters: Optional[List[Any]] = None,
+    is_multi_character: bool = False,
 ) -> List[str]:
     """Validate a plan dictionary against contract, schema, timing, and platform limits."""
     errors: List[str] = []
@@ -409,11 +564,15 @@ def validate_plan(
             if not matches:
                 errors.append(mismatch_err)
 
-        # Character presence check (safety net)
-        if mode == "character" and character_desc:
+        # Legacy single-character presence check (safety net)
+        if mode == "character" and character_desc and not is_multi_character:
             has_char, char_err = check_character_in_visual_prompts(scenes, character_desc)
             if not has_char:
                 errors.append(char_err)
+
+        # Multi-character assignment validation (also rejects stray characters when list is empty)
+        if available_characters is not None:
+            errors.extend(validate_scene_characters(scenes, available_characters))
 
     return errors
 
@@ -422,6 +581,8 @@ def sanitize_and_finalize_plan(
     plan: Dict[str, Any],
     mode: str,
     character_desc: Optional[str] = None,
+    available_characters: Optional[List[Any]] = None,
+    is_multi_character: bool = False,
 ) -> Dict[str, Any]:
     """Sanitize fields, enforce speech timings, visual styles, brand casing, and assemble platform text."""
     is_video_mode = mode == "video"
@@ -483,9 +644,13 @@ def sanitize_and_finalize_plan(
     else:
         scenes = plan.get("scenes", [])
 
-        # Guarantee character description in visual prompts
-        if mode == "character" and character_desc:
+        # Guarantee legacy single-character description in visual prompts
+        if mode == "character" and character_desc and not is_multi_character:
             ensure_character_in_visual_prompts(scenes, character_desc)
+
+        # Normalize per-scene multi-character assignments (canonical label casing / empty list)
+        if available_characters is not None:
+            normalize_scene_characters(scenes, available_characters)
 
         # Code sets the durations (speech fit) & visual prompt style suffix & brand casing
         for idx, scene in enumerate(scenes, start=1):

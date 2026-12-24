@@ -11,7 +11,12 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import yaml
 
 from core.agent import BaseAgent
-from core.contracts import AgentResult, AgentTask
+from core.contracts import (
+    AgentResult,
+    AgentTask,
+    CharacterImage as SpecCharacterImage,
+    CharacterModel as SpecCharacterModel,
+)
 from core.llm.providers import LLMQuotaExhaustedError, format_reset_ist, redact_secrets
 from core.runfolder import append_event
 from agents.video_gen.defaults import (
@@ -228,27 +233,71 @@ class VideoGenAgent(BaseAgent):
                 _safe_append_event(task.run_dir, "video_gen_error", {"error": err_msg})
                 return AgentResult(status="failed", error=err_msg, summary=err_msg)
 
-        # Build CharacterModel
-        char_desc = (
-            task.spec.character_text
-            or spec_yaml.get("character_text")
-            or (spec_yaml.get("character", {}).get("description") if isinstance(spec_yaml.get("character"), dict) else "")
-            or ""
-        )
-        char_img = (
-            task.spec.character_image
-            or spec_yaml.get("character_image")
-            or (spec_yaml.get("character", {}).get("image") if isinstance(spec_yaml.get("character"), dict) else None)
-        )
-        if char_img:
-            raw_char_path = Path(str(char_img).strip())
-            if raw_char_path.is_file():
-                char_img = str(raw_char_path.resolve())
+        # Resolve multi-character definitions (task.spec.characters > spec_yaml.characters)
+        raw_spec_chars = list(getattr(task.spec, "characters", None) or [])
+        if not raw_spec_chars and isinstance(spec_yaml.get("characters"), list):
+            raw_spec_chars = list(spec_yaml["characters"])
+
+        spec_characters: List[SpecCharacterModel] = []
+        for raw_c in raw_spec_chars:
+            if isinstance(raw_c, SpecCharacterModel):
+                c_obj = raw_c
+            elif isinstance(raw_c, dict):
+                c_obj = SpecCharacterModel.from_dict(raw_c)
             else:
-                run_relative = Path(task.run_dir) / raw_char_path
-                if run_relative.is_file():
-                    char_img = str(run_relative.resolve())
-        character = CharacterModel.build(description=char_desc, reference_image=char_img)
+                continue
+            resolved_imgs: List[SpecCharacterImage] = []
+            for img in c_obj.images:
+                img_path_str = str(img.path or "").strip()
+                if img_path_str:
+                    raw_p = Path(img_path_str)
+                    if raw_p.is_file():
+                        img_path_str = str(raw_p.resolve())
+                    else:
+                        run_rel = Path(task.run_dir) / raw_p
+                        if run_rel.is_file():
+                            img_path_str = str(run_rel.resolve())
+                resolved_imgs.append(
+                    SpecCharacterImage(
+                        label=img.label,
+                        path=img_path_str,
+                        mime_type=img.mime_type,
+                        sort_order=img.sort_order,
+                    )
+                )
+            spec_characters.append(
+                SpecCharacterModel(
+                    id=c_obj.id,
+                    name=c_obj.name,
+                    description=c_obj.description,
+                    images=resolved_imgs,
+                )
+            )
+
+        # Build legacy CharacterModel (kept empty when multi-character mode is active)
+        if spec_characters:
+            character = CharacterModel.build(description="", reference_image=None)
+        else:
+            char_desc = (
+                task.spec.character_text
+                or spec_yaml.get("character_text")
+                or (spec_yaml.get("character", {}).get("description") if isinstance(spec_yaml.get("character"), dict) else "")
+                or ""
+            )
+            char_img = (
+                task.spec.character_image
+                or spec_yaml.get("character_image")
+                or (spec_yaml.get("character", {}).get("image") if isinstance(spec_yaml.get("character"), dict) else None)
+            )
+            if char_img:
+                raw_char_path = Path(str(char_img).strip())
+                if raw_char_path.is_file():
+                    char_img = str(raw_char_path.resolve())
+                else:
+                    run_relative = Path(task.run_dir) / raw_char_path
+                    if run_relative.is_file():
+                        char_img = str(run_relative.resolve())
+            character = CharacterModel.build(description=char_desc, reference_image=char_img)
 
         # 3. Prepare engine for run
         user_id = (
@@ -288,6 +337,7 @@ class VideoGenAgent(BaseAgent):
             "run_dir": task.run_dir,
             "agent_dir": agent_dir,
             "user_id": user_id,
+            "characters": spec_characters,
             "planned_clips": scenes_to_generate,
             "planned_durations": planned_durations,
             "total_plan_scenes": len(scenes),
@@ -356,6 +406,18 @@ class VideoGenAgent(BaseAgent):
                     return dict(raw) if isinstance(raw, dict) else None
             raw = layout_map.get(scene_id)
             return dict(raw) if isinstance(raw, dict) else None
+
+        def _read_scene_notes(scene_id: Any) -> List[str]:
+            notes_map = getattr(engine, "last_scene_notes", None)
+            if not isinstance(notes_map, dict):
+                return []
+            lock = getattr(engine, "_timings_lock", None)
+            if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+                with lock:
+                    raw = notes_map.get(scene_id)
+                    return [str(n) for n in raw] if isinstance(raw, list) else []
+            raw = notes_map.get(scene_id)
+            return [str(n) for n in raw] if isinstance(raw, list) else []
 
         for idx, item in enumerate(scene_plan):
             scene_id = item["scene_id"]
@@ -461,6 +523,11 @@ class VideoGenAgent(BaseAgent):
                         clip_record["layout_check"] = layout_info
                         event_data["layout_violations"] = list(violations_after)
                         event_data["layout_check"] = layout_info
+
+                    scene_notes = _read_scene_notes(scene_id)
+                    if scene_notes:
+                        clip_record["notes"] = list(scene_notes)
+                        event_data["notes"] = list(scene_notes)
 
                     _locked_event("video_gen_clip_created", event_data)
                     return idx, clip_record, None, None

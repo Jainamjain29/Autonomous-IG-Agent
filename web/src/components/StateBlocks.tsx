@@ -43,7 +43,15 @@ export function SuccessBanner({ message }: { message: string }) {
   );
 }
 
-export function InfoBanner({ message }: { message: string }) {
+export function WarnBanner({ message }: { message: ReactNode }) {
+  return (
+    <div className="banner banner-warn" role="status">
+      {message}
+    </div>
+  );
+}
+
+export function InfoBanner({ message }: { message: ReactNode }) {
   return (
     <div className="banner banner-info" role="status">
       {message}
@@ -54,15 +62,22 @@ export function InfoBanner({ message }: { message: string }) {
 export function StatusBadge({ status }: { status: string }) {
   const normalized = (status || 'DRAFT').toUpperCase();
   let tone = 'status-draft';
-  if (normalized === 'COMPLETED' || normalized === 'APPROVED') {
+  if (normalized === 'COMPLETED' || normalized === 'APPROVED' || normalized === 'SUCCEEDED') {
     tone = 'status-ok';
   } else if (
+    normalized === 'QUEUED' ||
+    normalized === 'RUNNING' ||
     normalized === 'WAITING_FOR_QUOTA' ||
     normalized === 'PENDING_APPROVAL' ||
     normalized === 'PUBLISH_UNCERTAIN'
   ) {
     tone = 'status-warn';
-  } else if (normalized === 'FAILED' || normalized === 'REJECTED') {
+  } else if (
+    normalized === 'FAILED' ||
+    normalized === 'REJECTED' ||
+    normalized === 'INTERRUPTED' ||
+    normalized === 'CANCELLED'
+  ) {
     tone = 'status-danger';
   }
   return <span className={`status-badge ${tone}`}>{normalized.replace(/_/g, ' ')}</span>;

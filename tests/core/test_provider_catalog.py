@@ -148,7 +148,10 @@ class TestProviderCatalog(unittest.TestCase):
                     200,
                     json_data={"data": [{"id": m} for m in reversed(expected_models)] + [{"id": expected_models[0]}]},
                 )
-                with patch("core.llm.provider_catalog.requests.get", return_value=resp) as mock_get:
+                with patch(
+                    "core.llm.url_safety.socket.getaddrinfo",
+                    return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+                ), patch("core.llm.provider_catalog.requests.get", return_value=resp) as mock_get:
                     result = fetch_provider_models(choice, secret, base_url=base_url, timeout_s=12)
 
                 self.assertEqual(result, sorted(expected_models))

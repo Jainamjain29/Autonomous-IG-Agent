@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import base64
+import html
 import io
 import json
+import mimetypes
 import re
 import subprocess
 import tempfile
@@ -23,6 +25,7 @@ except ImportError:  # pragma: no cover - fallback uses ffmpeg
     ImageChops = None  # type: ignore[assignment]
     ImageStat = None  # type: ignore[assignment]
 
+from core.contracts import CharacterModel as SpecCharacterModel
 from core.llm import complete
 from core.llm.providers import LLMQuotaExhaustedError
 from agents.video_gen.defaults import (
@@ -153,6 +156,85 @@ def has_requested_character(character: Any) -> bool:
     has_desc = isinstance(desc, str) and bool(desc.strip())
     has_ref = isinstance(ref, str) and bool(ref.strip())
     return has_desc or has_ref
+
+
+_LEFTOVER_CHAR_TOKEN_RE = re.compile(r"\{\{CHAR(?:ACTER|_[A-Za-z0-9_]+)\}\}")
+CHARACTER_ASPECT_DISTORTION_MAX = 0.15
+
+
+def make_character_token(char_id: str) -> str:
+    """Return unique HTML placeholder token {{CHAR_<SAFE_ID>}} for a character ID."""
+    safe = re.sub(r"[^A-Za-z0-9]+", "_", str(char_id or "").strip()).strip("_").upper() or "CHAR"
+    return f"{{{{CHAR_{safe}}}}}"
+
+
+def _parse_spec_characters(raw_chars: Any) -> List[SpecCharacterModel]:
+    """Normalize a list of SpecCharacterModel objects or dicts into SpecCharacterModel instances."""
+    parsed: List[SpecCharacterModel] = []
+    if not isinstance(raw_chars, list):
+        return parsed
+    for item in raw_chars:
+        if isinstance(item, SpecCharacterModel):
+            parsed.append(item)
+        elif isinstance(item, dict):
+            parsed.append(SpecCharacterModel.from_dict(item))
+    return parsed
+
+
+def _resolve_local_image_path(raw_path: str, run_dir: Optional[Path]) -> Optional[Path]:
+    """Resolve an absolute or run-dir-relative image path if it exists on disk."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_file():
+        return candidate.resolve()
+    if run_dir is not None:
+        rel = run_dir / candidate
+        if rel.is_file():
+            return rel.resolve()
+    return None
+
+
+def _guess_image_mime(path: Path, explicit_mime: Optional[str] = None) -> str:
+    """Determine MIME type for an image file."""
+    if explicit_mime and str(explicit_mime).strip().startswith("image/"):
+        return str(explicit_mime).strip()
+    ext = path.suffix.lower().lstrip(".")
+    if ext in ("jpg", "jpeg"):
+        return "image/jpeg"
+    if ext in ("png", "webp", "gif", "svg"):
+        return "image/svg+xml" if ext == "svg" else f"image/{ext}"
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed if guessed and guessed.startswith("image/") else "image/png"
+
+
+def build_character_img_tag(
+    char_id: str,
+    char_name: str,
+    img_path: Path,
+    mime_type: Optional[str] = None,
+) -> str:
+    """Embed a character image file as a base64 data URI <img> preserving aspect ratio."""
+    mime = _guess_image_mime(img_path, mime_type)
+    b64_data = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    data_uri = f"data:{mime};base64,{b64_data}"
+    safe_id = html.escape(str(char_id), quote=True)
+    safe_alt = html.escape(str(char_name or char_id), quote=True)
+    return (
+        f'<img src="{data_uri}" '
+        f'data-role="character" data-character-id="{safe_id}" '
+        f'style="width:100%;height:100%;object-fit:contain;display:block;" '
+        f'alt="{safe_alt}" />'
+    )
+
+
+def apply_character_tokens(raw_html: str, token_map: Dict[str, str]) -> str:
+    """Replace planned character tokens and strip any leftover {{CHAR_...}} / {{CHARACTER}} tokens."""
+    rendered = raw_html
+    for token, replacement in token_map.items():
+        rendered = rendered.replace(token, replacement)
+    return _LEFTOVER_CHAR_TOKEN_RE.sub("", rendered)
 
 
 def _normalize_design_kit(kit_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -491,6 +573,8 @@ _LAYOUT_INSPECT_JS = r"""
     const TOL = cfg.tol;
     const VIEW_W = cfg.viewW;
     const VIEW_H = cfg.viewH;
+    const EXPECTED_CHAR_IDS = Array.isArray(cfg.expectedCharIds) ? cfg.expectedCharIds : [];
+    const CHAR_ASPECT_MAX = typeof cfg.charAspectMax === 'number' ? cfg.charAspectMax : 0.15;
 
     const SKIP_TAGS = new Set([
         'html', 'body', 'head', 'script', 'style', 'meta', 'link',
@@ -866,6 +950,109 @@ _LAYOUT_INSPECT_JS = r"""
         });
     }
 
+    // 5. Planned multi-character checks ([data-character-id="<id>"])
+    const characterIssues = [];
+    function hasDirectVisibleText(node) {
+        if (!node || !node.childNodes) return false;
+        for (const child of node.childNodes) {
+            if (child.nodeType === 3 && child.nodeValue && child.nodeValue.trim()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (EXPECTED_CHAR_IDS.length > 0) {
+        const charEls = Array.from(document.querySelectorAll('[data-character-id]'));
+        for (const cid of EXPECTED_CHAR_IDS) {
+            const matches = charEls.filter(e => e.getAttribute('data-character-id') === cid);
+            if (matches.length === 0) {
+                characterIssues.push(`character "${cid}" is missing from DOM (expected [data-character-id="${cid}"])`);
+                continue;
+            }
+            const el = matches[0];
+            const styleInfo = getEffectiveStyleInfo(el);
+            const rect = el.getBoundingClientRect();
+            if (!styleInfo.visibleByStyle || rect.width <= TOL || rect.height <= TOL) {
+                characterIssues.push(
+                    `character "${cid}" is not visible (opacity=${styleInfo.opacity.toFixed(2)}, size=${rect.width.toFixed(0)}x${rect.height.toFixed(0)})`
+                );
+                continue;
+            }
+            // Safe area check: x=65..960, y=270..1080
+            if (
+                rect.left < SAFE_X_MIN - TOL ||
+                rect.right > SAFE_X_MAX + TOL ||
+                rect.top < SAFE_Y_MIN - TOL ||
+                rect.bottom > SAFE_Y_MAX + TOL
+            ) {
+                characterIssues.push(
+                    `character "${cid}" bounds (${rect.left.toFixed(0)},${rect.top.toFixed(0)})-(${rect.right.toFixed(0)},${rect.bottom.toFixed(0)}) outside safe area x=${SAFE_X_MIN.toFixed(0)}..${SAFE_X_MAX.toFixed(0)}, y=${SAFE_Y_MIN.toFixed(0)}..${SAFE_Y_MAX.toFixed(0)}`
+                );
+            }
+            // Natural aspect ratio preservation check (<= 15% distortion)
+            const tag = el.tagName.toLowerCase();
+            const cs = window.getComputedStyle(el);
+            if (tag === 'img' && el.naturalWidth > 0 && el.naturalHeight > 0) {
+                const tr = parseCssTransformScale(el);
+                const scaleRatio = tr.sy > 0 ? (tr.sx / tr.sy) : 1.0;
+                const scaleDistortion = Math.abs(scaleRatio - 1.0);
+                if (scaleDistortion > CHAR_ASPECT_MAX) {
+                    characterIssues.push(
+                        `character "${cid}" aspect ratio distorted by ${(scaleDistortion * 100).toFixed(1)}% via transform scale (${tr.sx.toFixed(2)}x${tr.sy.toFixed(2)}, max ${(CHAR_ASPECT_MAX * 100).toFixed(0)}%)`
+                    );
+                } else {
+                    const objFit = (cs.objectFit || 'fill').toLowerCase();
+                    if (objFit !== 'contain' && objFit !== 'scale-down' && objFit !== 'cover') {
+                        const natRatio = el.naturalWidth / el.naturalHeight;
+                        const renRatio = rect.width / rect.height;
+                        const distortion = Math.abs(renRatio - natRatio) / natRatio;
+                        if (distortion > CHAR_ASPECT_MAX) {
+                            characterIssues.push(
+                                `character "${cid}" aspect ratio distorted by ${(distortion * 100).toFixed(1)}% (rendered ${renRatio.toFixed(2)} vs natural ${natRatio.toFixed(2)}, object-fit=${objFit}, max ${(CHAR_ASPECT_MAX * 100).toFixed(0)}%)`
+                            );
+                        }
+                    }
+                }
+            }
+            // Occlusion check at center point
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            if (cx < 0 || cx > VIEW_W || cy < 0 || cy > VIEW_H) {
+                characterIssues.push(
+                    `character "${cid}" center (${cx.toFixed(0)},${cy.toFixed(0)}) is outside viewport ${VIEW_W}x${VIEW_H}`
+                );
+            } else {
+                const stack = typeof document.elementsFromPoint === 'function'
+                    ? document.elementsFromPoint(cx, cy)
+                    : (document.elementFromPoint(cx, cy) ? [document.elementFromPoint(cx, cy)] : []);
+                let blocker = null;
+                for (const candidate of stack) {
+                    if (candidate === el || el.contains(candidate)) {
+                        break;
+                    }
+                    if (candidate.contains && candidate.contains(el)) {
+                        continue;
+                    }
+                    const cStyle = getEffectiveStyleInfo(candidate);
+                    if (!cStyle.visibleByStyle) {
+                        continue;
+                    }
+                    const cCs = window.getComputedStyle(candidate);
+                    if (hasVisiblePaint(candidate, cCs) || hasDirectVisibleText(candidate)) {
+                        blocker = candidate;
+                        break;
+                    }
+                }
+                if (blocker) {
+                    characterIssues.push(
+                        `character "${cid}" is covered/occluded by ${elLabel(blocker)} at center (${cx.toFixed(0)},${cy.toFixed(0)})`
+                    );
+                }
+            }
+        }
+    }
+
     return {
         totalWords,
         textPreview: textSnippets.join(' '),
@@ -873,7 +1060,8 @@ _LAYOUT_INSPECT_JS = r"""
         visibleSubjectCount,
         subjectIssues,
         subtitleIssues,
-        squashEntries
+        squashEntries,
+        characterIssues
     };
 }
 """
@@ -923,6 +1111,7 @@ def check_scene_layout(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     timeout_s: float = 30.0,
+    expected_character_ids: Optional[List[str]] = None,
 ) -> List[str]:
     """Inspect a scene HTML animation in headless Chromium and return layout/motion violations.
 
@@ -932,8 +1121,10 @@ def check_scene_layout(
       3. Subtitle reserve zone (y=1080..1250): clear of all non-background painted elements.
       4. Squashed elements: no non-background element < 20% of its natural width or height
          (excluding entrance/exit where t <= 0.5s, t >= duration_s - 0.5s, or opacity < 0.85).
+      5. Planned characters (when ``expected_character_ids`` provided): exists, visible, inside
+         x=65..960, y=270..1080, natural aspect ratio preserved (distortion <= 15%), not occluded.
     And checks motion every 0.5s:
-      5. No consecutive stretch > 1.0s with mean pixel difference < 0.5.
+      6. No consecutive stretch > 1.0s with mean pixel difference < 0.5.
     """
     violations: List[str] = []
     if not isinstance(html_content, str) or not html_content.strip():
@@ -1029,6 +1220,8 @@ def check_scene_layout(
                     "tol": _LAYOUT_FLOAT_TOL,
                     "viewW": width,
                     "viewH": height,
+                    "expectedCharIds": list(expected_character_ids or []),
+                    "charAspectMax": CHARACTER_ASPECT_DISTORTION_MAX,
                 }
 
                 # Sample layout at 10%, 50%, 90%
@@ -1067,6 +1260,10 @@ def check_scene_layout(
                         violations.append(
                             f"t={label}: ... and {len(sub_issues) - max_sub_report} more non-background element(s) in subtitle zone y={SUBTITLE_Y_MIN:.0f}..{SUBTITLE_Y_MAX:.0f}"
                         )
+
+                    # 4. Planned multi-character checks
+                    for msg in res.get("characterIssues", []):
+                        violations.append(f"t={label}: {msg}")
 
                     # Collect squash metrics across samples for cross-sample baseline
                     entries = res.get("squashEntries", [])
@@ -1229,6 +1426,8 @@ class AICodeProvider(VideoProvider):
         self.last_scene_layout: Dict[Any, Dict[str, Any]] = {}
         self._timings_lock = threading.Lock()
         self._user_id: str = "local"
+        self.available_characters: List[SpecCharacterModel] = []
+        self._run_dir: Optional[Path] = None
 
     def _extract_viewbox(self, svg_text: str) -> str:
         """Extract viewBox from SVG markup if available, otherwise return default."""
@@ -1237,19 +1436,77 @@ class AICodeProvider(VideoProvider):
             return match.group(1).strip()
         return "0 0 500 500"
 
+    def _resolve_scene_characters(self, scene: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Resolve scene['characters'] against self.available_characters into unique tokens and image tags."""
+        raw_scene_chars = scene.get("characters")
+        if not isinstance(raw_scene_chars, list) or not raw_scene_chars:
+            return []
+
+        by_id: Dict[str, SpecCharacterModel] = {c.id: c for c in self.available_characters if c.id}
+        resolved: List[Dict[str, Any]] = []
+        used_tokens: set = set()
+        seen_ids: set = set()
+
+        for entry in raw_scene_chars:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("id") or "").strip()
+            if not cid or cid in seen_ids or cid not in by_id:
+                continue
+            seen_ids.add(cid)
+            char_obj = by_id[cid]
+            requested_label = entry.get("image_label")
+            char_img = char_obj.get_image(requested_label)
+
+            base_token = make_character_token(cid)
+            token = base_token
+            if token in used_tokens:
+                suffix = 2
+                inner = base_token[2:-2]
+                while f"{{{{{inner}_{suffix}}}}}" in used_tokens:
+                    suffix += 1
+                token = f"{{{{{inner}_{suffix}}}}}"
+            used_tokens.add(token)
+
+            img_path = _resolve_local_image_path(char_img.path, self._run_dir) if char_img else None
+            img_tag = ""
+            if img_path is not None and char_img is not None:
+                img_tag = build_character_img_tag(
+                    char_id=char_obj.id,
+                    char_name=char_obj.name,
+                    img_path=img_path,
+                    mime_type=char_img.mime_type,
+                )
+
+            resolved.append({
+                "id": char_obj.id,
+                "name": char_obj.name or char_obj.id,
+                "description": char_obj.description or "",
+                "image_label": char_img.label if char_img else "",
+                "image_path": str(img_path) if img_path else "",
+                "has_image": bool(img_tag),
+                "token": token,
+                "img_tag": img_tag,
+            })
+
+        return resolved
+
     def prepare(self, run_ctx: Dict[str, Any], character: CharacterModel) -> None:
         """Prepare design kit and (only when requested) character slot content once per run."""
         self._user_id = str(run_ctx.get("user_id") or "").strip() or "local"
         run_dir = Path(run_ctx["run_dir"])
+        self._run_dir = run_dir
         self.agent_dir = Path(run_ctx.get("agent_dir") or (run_dir / "video_gen"))
         self.agent_dir.mkdir(parents=True, exist_ok=True)
+        self.available_characters = _parse_spec_characters(run_ctx.get("characters"))
 
         kit_file = self.agent_dir / "design_kit.json"
         svg_file = self.agent_dir / "character.svg"
 
-        want_character = has_requested_character(character)
-        if not want_character:
-            # No character requested: do NOT generate, write, or reuse character.svg
+        want_legacy_character = has_requested_character(character)
+        is_multi_character = bool(self.available_characters)
+        if is_multi_character or not want_legacy_character:
+            # Multi-character or no-character run: do NOT generate, write, or reuse character.svg
             self.character_svg = ""
             self.character_slot_content = ""
             self.character_viewbox = ""
@@ -1500,11 +1757,24 @@ class AICodeProvider(VideoProvider):
         fps: int,
         user_id: Optional[str] = None,
     ) -> str:
-        """Invoke LLM for HTML animation code; replace/strip {{CHARACTER}}; test render; retry once on error."""
+        """Invoke LLM for HTML animation code; replace/strip character tokens; test render; retry on error."""
         effective_user_id = str(user_id or self._user_id or "local").strip() or "local"
         scene_id = scene.get("id", 1)
-        want_character = has_requested_character(character)
-        slot_content = self.character_slot_content if want_character else ""
+
+        is_multi_char_run = bool(self.available_characters)
+        planned_chars = self._resolve_scene_characters(scene) if is_multi_char_run else []
+        planned_img_chars = [c for c in planned_chars if c["has_image"]]
+
+        want_legacy_character = (not is_multi_char_run) and has_requested_character(character)
+        token_map: Dict[str, str] = {}
+        expected_char_ids: List[str] = []
+
+        if is_multi_char_run:
+            for c in planned_img_chars:
+                token_map[c["token"]] = c["img_tag"]
+                expected_char_ids.append(c["id"])
+        elif want_legacy_character:
+            token_map["{{CHARACTER}}"] = self.character_slot_content
 
         kit = _normalize_design_kit(self.design_kit or {})
         palette_str = json.dumps(kit.get("palette", {}))
@@ -1531,7 +1801,19 @@ class AICodeProvider(VideoProvider):
         )
 
         character_contract_block = ""
-        if want_character:
+        if planned_img_chars:
+            token_list_str = ", ".join(c["token"] for c in planned_img_chars)
+            character_contract_block = (
+                "CHARACTER CONSISTENCY SLOT CONTRACT (MULTI-CHARACTER):\n"
+                "- NEVER draw or redraw any character as SVG or inline artwork.\n"
+                f"- Place EACH required placeholder token ({token_list_str}) inside its own animated container wrapper "
+                "(e.g. `<div class=\"char-wrap\" style=\"position:absolute; left:200px; top:380px; width:360px; height:520px; z-index:10;\">{{CHAR_ID}}</div>`).\n"
+                "- Animate each wrapper container to enter, move, scale (uniformly), tilt, and react smoothly.\n"
+                "- Keep each character's natural proportions (NEVER stretch or squash with non-uniform scaleX/scaleY).\n"
+                "- NEVER cover or occlude any character with text, shapes, or overlays (keep character wrappers above props/cards).\n"
+                "- Keep EVERY character strictly inside the safe area (x=65..960, y=270..1080).\n\n"
+            )
+        elif want_legacy_character:
             character_contract_block = (
                 "CHARACTER CONSISTENCY SLOT CONTRACT:\n"
                 "- Scene HTML must NOT draw its own character SVG or embedded image.\n"
@@ -1567,7 +1849,19 @@ class AICodeProvider(VideoProvider):
             f"Design Kit line_weight: {line_weight}",
             f"Design Kit lighting: {lighting}",
         ]
-        if want_character:
+        if planned_img_chars:
+            user_lines.append("Characters assigned to this scene:")
+            for c in planned_img_chars:
+                desc_part = f" — {c['description']}" if c["description"] else ""
+                pose_part = f" (pose: {c['image_label']})" if c["image_label"] else ""
+                user_lines.append(f"  - {c['token']}: {c['name']} [id={c['id']}]{pose_part}{desc_part}")
+            user_lines.append("")
+            user_lines.append(
+                "Write the complete self-contained HTML document. Remember: NEVER redraw the characters. "
+                "Place each character token inside its own animated wrapper (enter, move, scale, tilt, react), "
+                "uncovered, with natural proportions, strictly inside x=65..960 and y=270..1080."
+            )
+        elif want_legacy_character:
             char_desc = character.description or "Main recurring character"
             viewbox_str = self.character_viewbox or "0 0 500 500 (1:1 square aspect ratio)"
             user_lines.append(f"Character Description: {char_desc}")
@@ -1592,9 +1886,16 @@ class AICodeProvider(VideoProvider):
         render_time_s = 0.0
         winning_model: Optional[str] = None
         layout_meta: Optional[Dict[str, Any]] = None
-        retry_slot_note = (
-            "the token {{CHARACTER}} is placed in your wrapper, " if want_character else ""
-        )
+        if planned_img_chars:
+            tokens_joined = ", ".join(c["token"] for c in planned_img_chars)
+            retry_slot_note = f"each required token ({tokens_joined}) is placed in its own wrapper, "
+            repair_token_note = f"Keep each character token ({tokens_joined}) inside its own uncovered, undistorted wrapper in x=65..960, y=270..1080. "
+        elif want_legacy_character:
+            retry_slot_note = "the token {{CHARACTER}} is placed in your wrapper, "
+            repair_token_note = "Keep the {{CHARACTER}} token inside its wrapper. "
+        else:
+            retry_slot_note = ""
+            repair_token_note = ""
 
         def _call_llm(msgs: List[Dict[str, Any]]) -> Tuple[str, str, Optional[str]]:
             nonlocal llm_time_s
@@ -1608,7 +1909,7 @@ class AICodeProvider(VideoProvider):
             llm_time_s += time.perf_counter() - t_start
             data = response.data if isinstance(response.data, dict) else json.loads(response.text)
             raw = data.get("html", "")
-            rendered = raw.replace("{{CHARACTER}}", slot_content)
+            rendered = apply_character_tokens(raw, token_map)
             return raw, rendered, _extract_response_model(response)
 
         def _run_layout_check(html_text: str) -> List[str]:
@@ -1619,6 +1920,7 @@ class AICodeProvider(VideoProvider):
                     width=width,
                     height=height,
                     timeout_s=self.render_timeout_s,
+                    expected_character_ids=expected_char_ids or None,
                 )
             except Exception as check_err:
                 if "render timed out" in str(check_err).lower():
@@ -1691,7 +1993,7 @@ class AICodeProvider(VideoProvider):
                         "window.renderFrame(t_seconds), data-role=\"subject\", data-role=\"background\", "
                         "safe zones (x=65..960, y=270..1080; subtitle zone y=1080..1250 background-only), "
                         "text rules (<= 4 words, >= 64px), no squashing below 20%, and continuous motion (no pause > 1.0s). "
-                        f"{'Keep the {{CHARACTER}} token inside its wrapper. ' if want_character else ''}"
+                        f"{repair_token_note}"
                         "Return the corrected HTML in { 'html': '...' }."
                     ),
                 })

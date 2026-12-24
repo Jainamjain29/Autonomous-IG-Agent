@@ -1,0 +1,12 @@
+# Minimal runtime dependencies for the GitHub Actions reel worker.
+# Intentionally excludes dashboard/local-only packages (streamlit, SQLAlchemy,
+# alembic, pyngrok, google-generativeai, pyarrow).
+requests
+python-dotenv
+pyyaml
+cryptography
+openai-whisper
+imageio-ffmpeg
+edge-tts
+playwright>=1.40.0
+Pillow

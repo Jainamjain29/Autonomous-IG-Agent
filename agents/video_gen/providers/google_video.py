@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import mimetypes
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlparse, urlunparse
 
 import requests
 
+from core.contracts import CharacterModel as SpecCharacterModel
 from agents.video_gen.defaults import (
     DEFAULT_GOOGLE_VIDEO_COST_CAP_USD,
     DEFAULT_GOOGLE_VIDEO_COST_PER_SECOND_USD,
@@ -44,9 +47,16 @@ from agents.video_gen.providers.base import (
     register_provider,
 )
 
+logger = logging.getLogger(__name__)
+
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_API_HOST = "generativelanguage.googleapis.com"
 _COST_EPSILON = 1e-9
+
+# Gemini Omni 1.2 Flash reference image limits (https://aistudio.google.com/docs/omni)
+GOOGLE_VIDEO_MAX_CHARACTERS_PER_REQUEST = 2
+GOOGLE_VIDEO_MAX_IMAGES_PER_CHARACTER = 3
+GOOGLE_VIDEO_MAX_TOTAL_IMAGES = 6
 
 
 def _redact_key(text: str, api_key: Optional[str]) -> str:
@@ -266,6 +276,169 @@ def _build_interaction_input(prompt: str, character: Optional[CharacterModel]) -
     ]
 
 
+def _parse_spec_characters(raw_chars: Any) -> List[SpecCharacterModel]:
+    """Normalize a list of SpecCharacterModel objects or dicts into SpecCharacterModel instances."""
+    parsed: List[SpecCharacterModel] = []
+    if not isinstance(raw_chars, list):
+        return parsed
+    for item in raw_chars:
+        if isinstance(item, SpecCharacterModel):
+            parsed.append(item)
+        elif isinstance(item, dict):
+            parsed.append(SpecCharacterModel.from_dict(item))
+    return parsed
+
+
+def _resolve_local_image_path(raw_path: str, run_dir: Optional[Path]) -> Optional[Path]:
+    """Resolve an absolute or run-dir-relative image path if it exists on disk."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_file():
+        return candidate.resolve()
+    if run_dir is not None:
+        rel = run_dir / candidate
+        if rel.is_file():
+            return rel.resolve()
+    return None
+
+
+def _guess_mime_type(path: Path, explicit_mime: Optional[str] = None) -> str:
+    """Resolve image MIME type preferring explicit valid image/* MIME type."""
+    if explicit_mime and str(explicit_mime).strip().startswith("image/"):
+        return str(explicit_mime).strip()
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed if guessed and guessed.startswith("image/") else "image/png"
+
+
+def build_multi_character_interaction_input(
+    visual_prompt: str,
+    scene_characters: Any,
+    available_characters: Sequence[SpecCharacterModel],
+    run_dir: Optional[Path] = None,
+    fallback_text: str = "",
+) -> Tuple[Any, List[str]]:
+    """Build Gemini Omni Interactions API 'input' payload for multi-character scenes.
+
+    Enforces Gemini Omni 1.2 Flash limits deterministically:
+      - Max 2 characters per request
+      - Max 3 reference images per character (chosen image_label first, then up to 2 others)
+      - Max 6 reference images total per request
+
+    Images are placed BEFORE the text prompt using inline base64 image objects.
+    Characters and poses are described in natural language (NO deprecated <IMAGE_REF_0> tags).
+    Returns (interaction_input, notes).
+    """
+    notes: List[str] = []
+    prompt_base = f"Scene: {visual_prompt}".strip() if visual_prompt else fallback_text.strip()
+
+    if not isinstance(scene_characters, list) or not scene_characters:
+        return prompt_base, notes
+
+    by_id: Dict[str, SpecCharacterModel] = {c.id: c for c in available_characters if c.id}
+    matched_entries: List[Tuple[SpecCharacterModel, str]] = []
+    seen_ids: set = set()
+    for entry in scene_characters:
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or "").strip()
+        if not cid or cid in seen_ids or cid not in by_id:
+            continue
+        seen_ids.add(cid)
+        chosen_label = str(entry.get("image_label") or "").strip()
+        matched_entries.append((by_id[cid], chosen_label))
+
+    if not matched_entries:
+        return prompt_base, notes
+
+    if len(matched_entries) > GOOGLE_VIDEO_MAX_CHARACTERS_PER_REQUEST:
+        dropped_ids = [c.id for c, _ in matched_entries[GOOGLE_VIDEO_MAX_CHARACTERS_PER_REQUEST:]]
+        note = (
+            f"Capped characters from {len(matched_entries)} to {GOOGLE_VIDEO_MAX_CHARACTERS_PER_REQUEST} "
+            f"for Gemini Omni request (dropped: {', '.join(dropped_ids)})."
+        )
+        notes.append(note)
+        logger.warning(note)
+        matched_entries = matched_entries[:GOOGLE_VIDEO_MAX_CHARACTERS_PER_REQUEST]
+
+    image_parts: List[Dict[str, Any]] = []
+    char_lines: List[str] = []
+    total_images_sent = 0
+    img_idx = 1
+
+    for char_obj, chosen_label in matched_entries:
+        # Order images: chosen image_label first, then remaining images in sort_order
+        ordered_imgs: List[Tuple[Any, bool]] = []
+        chosen_img = char_obj.get_image(chosen_label) if char_obj.images else None
+        if chosen_img is not None:
+            ordered_imgs.append((chosen_img, True))
+        for img in char_obj.images:
+            if chosen_img is not None and img is chosen_img:
+                continue
+            ordered_imgs.append((img, False))
+
+        # Check per-character image cap
+        if len(ordered_imgs) > GOOGLE_VIDEO_MAX_IMAGES_PER_CHARACTER:
+            note = (
+                f"Capped reference images for character '{char_obj.id}' from "
+                f"{len(ordered_imgs)} to {GOOGLE_VIDEO_MAX_IMAGES_PER_CHARACTER} "
+                f"(prioritized '{chosen_img.label if chosen_img else ''}')."
+            )
+            notes.append(note)
+            logger.warning(note)
+            ordered_imgs = ordered_imgs[:GOOGLE_VIDEO_MAX_IMAGES_PER_CHARACTER]
+
+        remaining_budget = GOOGLE_VIDEO_MAX_TOTAL_IMAGES - total_images_sent
+        if len(ordered_imgs) > remaining_budget:
+            note = (
+                f"Capped reference images for character '{char_obj.id}' to {remaining_budget} "
+                f"to respect {GOOGLE_VIDEO_MAX_TOTAL_IMAGES}-image Gemini Omni request limit."
+            )
+            notes.append(note)
+            logger.warning(note)
+            ordered_imgs = ordered_imgs[:remaining_budget]
+
+        img_descs: List[str] = []
+        for img_obj, is_chosen in ordered_imgs:
+            resolved_path = _resolve_local_image_path(img_obj.path, run_dir)
+            if resolved_path is None:
+                notes.append(
+                    f"Skipped missing reference image '{img_obj.label}' ({img_obj.path}) for character '{char_obj.id}'."
+                )
+                continue
+            mime_type = _guess_mime_type(resolved_path, img_obj.mime_type)
+            image_b64 = base64.b64encode(resolved_path.read_bytes()).decode("ascii")
+            image_parts.append({"type": "image", "mime_type": mime_type, "data": image_b64})
+            role_desc = "selected pose" if is_chosen else "additional reference"
+            label_desc = img_obj.label or "reference"
+            img_descs.append(f"reference image {img_idx} ({label_desc} - {role_desc})")
+            img_idx += 1
+            total_images_sent += 1
+
+        char_name = char_obj.name or char_obj.id
+        desc_text = f"- {char_name}"
+        if char_obj.description:
+            desc_text += f" ({char_obj.description})"
+        if img_descs:
+            desc_text += f": {', '.join(img_descs)}."
+        elif chosen_label:
+            desc_text += f" (pose: {chosen_label})."
+        char_lines.append(desc_text)
+
+    prompt_sections: List[str] = []
+    if char_lines:
+        prompt_sections.append("Characters in this scene:\n" + "\n".join(char_lines))
+    if prompt_base:
+        prompt_sections.append(prompt_base)
+    full_prompt = "\n\n".join(prompt_sections)
+
+    if not image_parts:
+        return full_prompt, notes
+
+    return image_parts + [{"type": "text", "text": full_prompt}], notes
+
+
 def check_google_video_cost_cap(
     durations_s: Sequence[int],
     max_clips: int = DEFAULT_GOOGLE_VIDEO_MAX_CLIPS,
@@ -383,6 +556,10 @@ class GoogleVideoProvider(VideoProvider):
         self.planned_estimated_cost_usd: float = 0.0
         self.spend_path: Optional[Path] = None
         self.spend_records: List[Dict[str, Any]] = []
+        self.available_characters: List[SpecCharacterModel] = []
+        self._run_dir: Optional[Path] = None
+        self.last_scene_notes: Dict[Any, List[str]] = {}
+        self._timings_lock = threading.Lock()
 
     @staticmethod
     def _normalize_resolution(raw: Any) -> str:
@@ -595,6 +772,10 @@ class GoogleVideoProvider(VideoProvider):
         """Load settings & persistent spend, enforce planned cost cap, resolve API key, and validate model."""
         _ = character
         if isinstance(run_ctx, dict):
+            if run_ctx.get("run_dir"):
+                self._run_dir = Path(run_ctx["run_dir"])
+            self.available_characters = _parse_spec_characters(run_ctx.get("characters"))
+
             raw_uid = run_ctx.get("user_id")
             if raw_uid is not None and str(raw_uid).strip():
                 new_uid = str(raw_uid).strip()
@@ -689,15 +870,34 @@ class GoogleVideoProvider(VideoProvider):
         # Refuse BEFORE sending HTTP POST if accepting this request would exceed caps
         scene_cost = self._check_running_cap(duration_s, scene_id=scene_id)
 
-        prompt_parts: List[str] = []
-        if character and character.locked_block:
-            prompt_parts.append(character.locked_block)
+        available_chars = (
+            _parse_spec_characters(target.get("available_characters"))
+            if target.get("available_characters") is not None
+            else self.available_characters
+        )
         visual_prompt = str(scene.get("visual_prompt", "")).strip()
-        if visual_prompt:
-            prompt_parts.append(f"Scene: {visual_prompt}")
-        prompt = "\n\n".join(prompt_parts) or str(scene.get("narration", "")).strip()
+        fallback_text = str(scene.get("narration", "")).strip()
 
-        interaction_input = _build_interaction_input(prompt=prompt, character=character)
+        if available_chars:
+            interaction_input, scene_notes = build_multi_character_interaction_input(
+                visual_prompt=visual_prompt,
+                scene_characters=scene.get("characters"),
+                available_characters=available_chars,
+                run_dir=self._run_dir,
+                fallback_text=fallback_text,
+            )
+            with self._timings_lock:
+                self.last_scene_notes[scene_id] = list(scene_notes)
+        else:
+            prompt_parts: List[str] = []
+            if character and character.locked_block:
+                prompt_parts.append(character.locked_block)
+            if visual_prompt:
+                prompt_parts.append(f"Scene: {visual_prompt}")
+            prompt = "\n\n".join(prompt_parts) or fallback_text
+            interaction_input = _build_interaction_input(prompt=prompt, character=character)
+            with self._timings_lock:
+                self.last_scene_notes[scene_id] = []
 
         # POST /v1beta/interactions (retries at most once on 429/5xx; NEVER on Timeout/ConnectionError)
         payload = self._post_interaction(

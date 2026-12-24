@@ -1,14 +1,29 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { listRuns } from '../lib/api';
+import { createSignedUrlMap, listRuns } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { formatDataError } from '../lib/authErrors';
 import { PLATFORM_OPTIONS, VIDEO_ENGINE_OPTIONS } from '../lib/providers';
+import { daysUntil, formatLocalDate, isExpiringSoon } from '../lib/time';
 import type { RunRecord } from '../lib/types';
 import { IconPlus } from '../components/Icons';
 import { EmptyState, ErrorBanner, LoadingState, StatusBadge } from '../components/StateBlocks';
 
+const STATUS_GROUP_ORDER = [
+  'RUNNING',
+  'QUEUED',
+  'WAITING_FOR_QUOTA',
+  'PENDING_APPROVAL',
+  'INTERRUPTED',
+  'FAILED',
+  'APPROVED',
+  'DRAFT',
+  'REJECTED',
+  'CANCELLED',
+];
+
 function getRunTitle(run: RunRecord): string {
+  if (run.title?.trim()) return run.title.trim();
   if (run.topic.trim()) return run.topic.trim();
   if (run.mode === 'script' && run.script.trim()) {
     const first = run.script.trim().split('\n')[0];
@@ -18,17 +33,10 @@ function getRunTitle(run: RunRecord): string {
     const first = run.character_description.trim().split('\n')[0];
     return first.length > 64 ? `${first.slice(0, 64)}…` : first;
   }
+  if (run.mode === 'video') {
+    return run.input_video_path?.split('/').pop() || 'Uploaded video Reel';
+  }
   return 'Untitled draft';
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
 }
 
 function formatPlatforms(platforms: string[]): string {
@@ -37,13 +45,15 @@ function formatPlatforms(platforms: string[]): string {
     .join(', ');
 }
 
-function formatEngine(engine: string): string {
-  return VIDEO_ENGINE_OPTIONS.find((opt) => opt.value === engine)?.label ?? engine;
+function formatEngine(run: RunRecord): string {
+  if (run.mode === 'video') return 'Existing video';
+  return VIDEO_ENGINE_OPTIONS.find((opt) => opt.value === run.video_engine)?.label ?? run.video_engine;
 }
 
 export function HomePage() {
   const { user } = useAuth();
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -54,6 +64,16 @@ export function HomePage() {
     try {
       const data = await listRuns(user.id);
       setRuns(data);
+
+      const thumbPaths = data
+        .map((r) => r.thumbnail_path)
+        .filter((p): p is string => Boolean(p));
+      if (thumbPaths.length > 0) {
+        const urls = await createSignedUrlMap('reels', thumbPaths);
+        setThumbMap(urls);
+      } else {
+        setThumbMap({});
+      }
     } catch (err) {
       setError(formatDataError(err));
     } finally {
@@ -73,7 +93,14 @@ export function HomePage() {
       existing.push(run);
       map.set(key, existing);
     }
-    return Array.from(map.entries());
+    return Array.from(map.entries()).sort(([a], [b]) => {
+      const idxA = STATUS_GROUP_ORDER.indexOf(a);
+      const idxB = STATUS_GROUP_ORDER.indexOf(b);
+      if (idxA === -1 && idxB === -1) return a.localeCompare(b);
+      if (idxA === -1) return 1;
+      if (idxB === -1) return -1;
+      return idxA - idxB;
+    });
   }, [runs]);
 
   return (
@@ -82,7 +109,7 @@ export function HomePage() {
         <div className="page-header-row">
           <div>
             <h1>My Reels</h1>
-            <p className="page-desc">Your saved drafts and Reels grouped by status.</p>
+            <p className="page-desc">Your drafts, running jobs, and finished Reels grouped by status.</p>
           </div>
           <Link to="/create" className="btn btn-primary" id="home-create-reel-btn">
             <IconPlus />
@@ -105,7 +132,7 @@ export function HomePage() {
       {!loading && !error && runs.length === 0 && (
         <EmptyState
           title="No Reels yet"
-          description="Create your first draft with a topic, script, or character description."
+          description="Create your first Reel with a topic, script, character, or existing video."
         />
       )}
 
@@ -117,20 +144,41 @@ export function HomePage() {
                 <span>{status.replace(/_/g, ' ')}</span>
                 <span>{items.length}</span>
               </div>
-              {items.map((run) => (
-                <Link key={run.id} to={`/reels/${run.id}`} className="run-card">
-                  <div className="run-card-top">
-                    <span className="run-card-title">{getRunTitle(run)}</span>
-                    <StatusBadge status={run.status} />
-                  </div>
-                  <div className="run-card-meta">
-                    <span>{run.mode}</span>
-                    <span>{formatPlatforms(run.platforms)}</span>
-                    <span>{formatEngine(run.video_engine)}</span>
-                    {formatDate(run.created_at) && <span>{formatDate(run.created_at)}</span>}
-                  </div>
-                </Link>
-              ))}
+              {items.map((run) => {
+                const thumbUrl = run.thumbnail_path ? thumbMap[run.thumbnail_path] : '';
+                const expiringSoon = isExpiringSoon(run.video_expires_at, 5);
+                const daysLeft = daysUntil(run.video_expires_at);
+                return (
+                  <Link key={run.id} to={`/reels/${run.id}`} className="run-card run-card-with-thumb">
+                    {thumbUrl && (
+                      <div className="run-card-thumb">
+                        <img src={thumbUrl} alt="" />
+                      </div>
+                    )}
+                    <div className="run-card-body">
+                      <div className="run-card-top">
+                        <span className="run-card-title">{getRunTitle(run)}</span>
+                        <StatusBadge status={run.status} />
+                      </div>
+                      <div className="run-card-meta">
+                        <span>{run.mode}</span>
+                        <span>{formatPlatforms(run.platforms)}</span>
+                        <span>{formatEngine(run)}</span>
+                        {formatLocalDate(run.created_at) && (
+                          <span>{formatLocalDate(run.created_at)}</span>
+                        )}
+                      </div>
+                      {expiringSoon && run.video_expires_at && (
+                        <span className="expiry-pill">
+                          {daysLeft !== null && daysLeft <= 0
+                            ? 'Video scheduled for deletion'
+                            : `Deletes ${formatLocalDate(run.video_expires_at)}`}
+                        </span>
+                      )}
+                    </div>
+                  </Link>
+                );
+              })}
             </section>
           ))}
         </div>

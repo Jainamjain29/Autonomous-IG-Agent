@@ -8,6 +8,13 @@ from urllib.parse import urlparse
 import requests
 
 from core.llm.providers import redact_secrets
+from core.llm.url_safety import (
+    UnsafeURLError,
+    is_builtin_catalog_url,
+    validate_custom_base_url,
+)
+
+_MAX_CUSTOM_TIMEOUT_S = 15
 
 
 @dataclass(frozen=True)
@@ -182,19 +189,32 @@ def fetch_provider_models(
     secrets = (key,)
 
     effective_base = (base_url or (spec.base_url if spec else "")).strip()
+    is_custom = choice == "custom" or (
+        bool(effective_base) and not is_builtin_catalog_url(effective_base)
+    )
+    if is_custom:
+        if not effective_base:
+            raise ValueError(f"Base URL is required to load models for {label}.")
+        effective_base = validate_custom_base_url(effective_base)
+        effective_timeout = min(int(timeout_s), _MAX_CUSTOM_TIMEOUT_S)
+    else:
+        effective_timeout = timeout_s
+
     if choice == "gemini":
         return _fetch_gemini_models(
             key=key,
             base_url=effective_base or PROVIDER_SPECS["gemini"].base_url,
-            timeout_s=timeout_s,
+            timeout_s=effective_timeout,
             secrets=secrets,
+            is_custom=is_custom,
         )
     if choice == "claude":
         return _fetch_claude_models(
             key=key,
             base_url=effective_base or PROVIDER_SPECS["claude"].base_url,
-            timeout_s=timeout_s,
+            timeout_s=effective_timeout,
             secrets=secrets,
+            is_custom=is_custom,
         )
     if not effective_base:
         raise ValueError(f"Base URL is required to load models for {label}.")
@@ -202,9 +222,36 @@ def fetch_provider_models(
         label=label,
         key=key,
         base_url=effective_base,
-        timeout_s=timeout_s,
+        timeout_s=effective_timeout,
         secrets=secrets,
+        is_custom=is_custom,
     )
+
+
+def _get_models_response(
+    *,
+    label: str,
+    url: str,
+    headers: Dict[str, str],
+    params: Optional[Dict[str, Any]],
+    timeout_s: int,
+    secrets: Tuple[str, ...],
+    is_custom: bool,
+) -> Any:
+    req_kwargs: Dict[str, Any] = {"headers": headers, "timeout": timeout_s}
+    if params:
+        req_kwargs["params"] = params
+    if is_custom:
+        req_kwargs["allow_redirects"] = False
+    try:
+        resp = requests.get(url, **req_kwargs)
+    except Exception as exc:
+        raise RuntimeError(
+            redact_secrets(f"Failed to load models from {label}: {exc}", secrets)
+        ) from None
+    if is_custom and 300 <= getattr(resp, "status_code", 0) < 400:
+        raise UnsafeURLError("Redirects are not allowed for custom provider URLs.")
+    return resp
 
 
 def _raise_http_error(label: str, resp: Any, secrets: Tuple[str, ...]) -> None:
@@ -221,6 +268,7 @@ def _fetch_gemini_models(
     base_url: str,
     timeout_s: int,
     secrets: Tuple[str, ...],
+    is_custom: bool = False,
 ) -> List[str]:
     clean_base = base_url.rstrip("/")
     url = f"{clean_base}/models" if clean_base.endswith("/v1beta") else f"{clean_base}/v1beta/models"
@@ -232,12 +280,15 @@ def _fetch_gemini_models(
         params: Dict[str, Any] = {"pageSize": 200}
         if page_token:
             params["pageToken"] = page_token
-        try:
-            resp = requests.get(url, headers=headers, params=params, timeout=timeout_s)
-        except Exception as exc:
-            raise RuntimeError(
-                redact_secrets(f"Failed to load models from Gemini: {exc}", secrets)
-            ) from None
+        resp = _get_models_response(
+            label="Gemini",
+            url=url,
+            headers=headers,
+            params=params,
+            timeout_s=timeout_s,
+            secrets=secrets,
+            is_custom=is_custom,
+        )
         if resp.status_code != 200:
             _raise_http_error("Gemini", resp, secrets)
         try:
@@ -268,6 +319,7 @@ def _fetch_claude_models(
     base_url: str,
     timeout_s: int,
     secrets: Tuple[str, ...],
+    is_custom: bool = False,
 ) -> List[str]:
     url = f"{base_url.rstrip('/')}/models"
     headers = {
@@ -279,15 +331,15 @@ def _fetch_claude_models(
     after_id: Optional[str] = None
     for _ in range(_MAX_MODEL_PAGES):
         params: Optional[Dict[str, Any]] = {"after_id": after_id} if after_id else None
-        try:
-            if params:
-                resp = requests.get(url, headers=headers, params=params, timeout=timeout_s)
-            else:
-                resp = requests.get(url, headers=headers, timeout=timeout_s)
-        except Exception as exc:
-            raise RuntimeError(
-                redact_secrets(f"Failed to load models from Claude: {exc}", secrets)
-            ) from None
+        resp = _get_models_response(
+            label="Claude",
+            url=url,
+            headers=headers,
+            params=params,
+            timeout_s=timeout_s,
+            secrets=secrets,
+            is_custom=is_custom,
+        )
         if resp.status_code != 200:
             _raise_http_error("Claude", resp, secrets)
         try:
@@ -319,16 +371,20 @@ def _fetch_openai_compat_models(
     base_url: str,
     timeout_s: int,
     secrets: Tuple[str, ...],
+    is_custom: bool = False,
 ) -> List[str]:
     url = f"{base_url.rstrip('/')}/models"
     headers = {"Authorization": f"Bearer {key}"}
 
-    try:
-        resp = requests.get(url, headers=headers, timeout=timeout_s)
-    except Exception as exc:
-        raise RuntimeError(
-            redact_secrets(f"Failed to load models from {label}: {exc}", secrets)
-        ) from None
+    resp = _get_models_response(
+        label=label,
+        url=url,
+        headers=headers,
+        params=None,
+        timeout_s=timeout_s,
+        secrets=secrets,
+        is_custom=is_custom,
+    )
     if resp.status_code != 200:
         _raise_http_error(label, resp, secrets)
     try:

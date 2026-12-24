@@ -102,6 +102,9 @@ class ContentAgent(BaseAgent):
         mode = raw_mode
 
         character_desc = self._resolve_character_desc(spec, raw_yaml_dict)
+        available_characters = spec.resolved_characters()
+        is_multi_character = bool(spec.characters)
+        prompt_characters = available_characters if is_multi_character else None
 
         # 2. Build system and user prompt for the given mode
         system_prompt = build_system_prompt(brand_voice=self.brand_voice, language=self.language)
@@ -124,23 +127,31 @@ class ContentAgent(BaseAgent):
                     status="failed",
                     error="Mode 'script' requires a non-empty script in spec.yaml",
                 )
-            user_prompt = build_script_prompt(script=user_script, topic=spec.topic)
+            user_prompt = build_script_prompt(
+                script=user_script,
+                topic=spec.topic,
+                characters=prompt_characters,
+            )
             expected_script = user_script
 
         elif mode == "character":
-            if not character_desc:
+            if not character_desc and not available_characters:
                 return AgentResult(
                     status="failed",
                     error="Mode 'character' requires 'character' or 'character_text' in spec.yaml",
                 )
             topic = spec.topic or "Tech Innovation"
-            user_prompt = build_character_prompt(topic=topic, character_desc=character_desc)
+            user_prompt = build_character_prompt(
+                topic=topic,
+                character_desc=character_desc or "",
+                characters=prompt_characters,
+            )
             expected_script = None
 
         else:
             # Default: generate mode
             topic = spec.topic or "Latest Tech Trends"
-            user_prompt = build_generate_prompt(topic=topic)
+            user_prompt = build_generate_prompt(topic=topic, characters=prompt_characters)
             expected_script = None
 
         messages: List[Dict[str, str]] = [
@@ -196,8 +207,8 @@ class ContentAgent(BaseAgent):
                 if isinstance(s, dict):
                     s["duration_hint_s"] = compute_scene_duration(s.get("narration", ""))
 
-        # Guarantee character description in every visual_prompt before validation
-        if mode == "character" and character_desc and isinstance(plan_data, dict):
+        # Guarantee legacy single-character description in every visual_prompt before validation
+        if mode == "character" and character_desc and not is_multi_character and isinstance(plan_data, dict):
             ensure_character_in_visual_prompts(plan_data.get("scenes", []), character_desc)
 
         # 4. Validate output
@@ -206,6 +217,8 @@ class ContentAgent(BaseAgent):
             mode=mode,
             expected_script=expected_script,
             character_desc=character_desc,
+            available_characters=available_characters,
+            is_multi_character=is_multi_character,
         )
 
         # 5. Handle repair / retry if validation failed
@@ -221,7 +234,11 @@ class ContentAgent(BaseAgent):
                     other_list = "\n".join(f"- {err}" for err in other_errors)
                     repair_prompt += f"\n\nAlso fix these validation errors:\n{other_list}"
             else:
-                repair_prompt = build_repair_prompt(errors, response.text)
+                repair_prompt = build_repair_prompt(
+                    errors,
+                    response.text,
+                    characters=prompt_characters,
+                )
 
             repair_messages: List[Dict[str, str]] = list(messages)
             repair_messages.append({"role": "assistant", "content": response.text})
@@ -255,8 +272,8 @@ class ContentAgent(BaseAgent):
                         if isinstance(s, dict):
                             s["duration_hint_s"] = compute_scene_duration(s.get("narration", ""))
 
-                # Guarantee character description on repaired data as well
-                if mode == "character" and character_desc and isinstance(repaired_data, dict):
+                # Guarantee legacy single-character description on repaired data as well
+                if mode == "character" and character_desc and not is_multi_character and isinstance(repaired_data, dict):
                     ensure_character_in_visual_prompts(repaired_data.get("scenes", []), character_desc)
 
                 repair_errors = validate_plan(
@@ -264,6 +281,8 @@ class ContentAgent(BaseAgent):
                     mode=mode,
                     expected_script=expected_script,
                     character_desc=character_desc,
+                    available_characters=available_characters,
+                    is_multi_character=is_multi_character,
                 )
                 if repair_errors:
                     return AgentResult(
@@ -282,6 +301,8 @@ class ContentAgent(BaseAgent):
             plan=plan_data,
             mode=mode,
             character_desc=character_desc,
+            available_characters=available_characters if is_multi_character else [],
+            is_multi_character=is_multi_character,
         )
 
         # 7. Atomically write plan.json (temp file + replace)

@@ -1,7 +1,7 @@
 """Prompt templates for the Content Agent."""
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, List, Optional, Sequence
 from agents.content.settings import (
     BRAND_HANDLE,
     BRAND_NAME,
@@ -16,7 +16,48 @@ from agents.content.settings import (
     TARGET_LENGTH_MIN_S,
 )
 
-PROMPT_VERSION: str = "1.1.0"
+PROMPT_VERSION: str = "1.2.0"
+
+
+def build_characters_block(characters: Optional[Sequence[Any]]) -> str:
+    """Format available characters and their image labels for LLM scene assignment."""
+    if not characters:
+        return ""
+    lines = [
+        "\n\nAvailable Characters (assign per scene ONLY where the story actually needs them):",
+    ]
+    for char in characters:
+        if isinstance(char, dict):
+            cid = str(char.get("id") or "").strip()
+            name = str(char.get("name") or cid).strip()
+            desc = str(char.get("description") or "").strip()
+            raw_imgs = char.get("images") or []
+            labels = [
+                str(img.get("label") if isinstance(img, dict) else getattr(img, "label", "")).strip()
+                for img in raw_imgs
+            ]
+        else:
+            cid = str(getattr(char, "id", "") or "").strip()
+            name = str(getattr(char, "name", "") or cid).strip()
+            desc = str(getattr(char, "description", "") or "").strip()
+            labels = [
+                str(getattr(img, "label", "")).strip()
+                for img in (getattr(char, "images", None) or [])
+            ]
+        labels = [lbl for lbl in labels if lbl]
+        labels_str = ", ".join(labels) if labels else "(none)"
+        desc_part = f" — {desc}" if desc else ""
+        lines.append(f"- id: \"{cid}\", name: \"{name}\"{desc_part} | image_labels: [{labels_str}]")
+
+    lines.append(
+        "\nCharacter Assignment Rules:\n"
+        "- Add `characters: [{\"id\": \"<char_id>\", \"image_label\": \"<label>\"}]` to each scene "
+        "ONLY when the story actually needs that character on screen.\n"
+        "- Do NOT put a character in every scene unless the story needs it. Use `characters: []` for scenes without characters.\n"
+        "- Use ONLY the exact `id` and `image_label` values listed above.\n"
+        "- Maximum 3 characters per scene."
+    )
+    return "\n".join(lines)
 
 
 def build_system_prompt(brand_voice: str = DEFAULT_BRAND_VOICE, language: str = DEFAULT_LANGUAGE) -> str:
@@ -45,8 +86,9 @@ def build_system_prompt(brand_voice: str = DEFAULT_BRAND_VOICE, language: str = 
     )
 
 
-def build_generate_prompt(topic: str) -> str:
+def build_generate_prompt(topic: str, characters: Optional[Sequence[Any]] = None) -> str:
     """Prompt for generating a complete concept from a topic."""
+    char_block = build_characters_block(characters)
     return (
         f"Create a short-form vertical video plan for the topic: '{topic}'.\n\n"
         f"1. Hook: Write a compelling first spoken sentence that grabs attention immediately.\n"
@@ -58,12 +100,18 @@ def build_generate_prompt(topic: str) -> str:
         f"4. Caption: Engaging description for social media without hashtags. First line must be a hook of at most 125 characters (hard requirement).\n"
         f"5. Hashtags: Up to 5 relevant hashtags.\n"
         f"6. Platform Text: Instagram caption (first line must be a hook of at most 125 characters), YouTube title (<= 100 chars, no < or >) and description (<= 5000 chars, no < or >)."
+        f"{char_block}"
     )
 
 
-def build_script_prompt(script: str, topic: Optional[str] = None) -> str:
+def build_script_prompt(
+    script: str,
+    topic: Optional[str] = None,
+    characters: Optional[Sequence[Any]] = None,
+) -> str:
     """Prompt for splitting a user-provided script into scenes without changing words."""
     topic_str = f"Topic: {topic}\n" if topic else ""
+    char_block = build_characters_block(characters)
     return (
         f"{topic_str}"
         f"The user has provided an exact voiceover script below.\n"
@@ -77,11 +125,28 @@ def build_script_prompt(script: str, topic: Optional[str] = None) -> str:
         f"3. Write rich, descriptive visual_prompt for each scene (one clear centered subject, vertical 9:16 composition, "
         f"no readable on-screen text, logos, or split screens).\n"
         f"4. Write title, caption (first line must be a hook of at most 125 characters), hashtags (up to 5), and platform_text (Instagram caption first line <= 125 characters, and YouTube)."
+        f"{char_block}"
     )
 
 
-def build_character_prompt(topic: str, character_desc: str) -> str:
-    """Prompt for concept generation with a consistent character."""
+def build_character_prompt(
+    topic: str,
+    character_desc: str = "",
+    characters: Optional[Sequence[Any]] = None,
+) -> str:
+    """Prompt for concept generation with a consistent character or multi-character cast."""
+    if characters:
+        char_block = build_characters_block(characters)
+        return (
+            f"Topic: '{topic}'\n"
+            f"{char_block.lstrip()}\n\n"
+            f"Visual Prompt Rules: One clear centered subject, vertical 9:16 composition, no readable on-screen text, "
+            f"letters, logos, or split screens.\n"
+            f"Narration Rules: Narration must be natural and spoken, with no filler (direct, conversational sentences people actually say aloud). Maximum ~18 words per scene.\n"
+            f"Caption Rule (hard requirement): The first line of `caption` and the Instagram caption must be a hook of at most 125 characters.\n\n"
+            f"Generate the full video plan with 4 to 8 scenes, matching hook, durations 3.0 to 8.0s each (summing 30-60s), "
+            f"caption, hashtags, and platform text."
+        )
     return (
         f"Topic: '{topic}'\n"
         f"Character Specification: '{character_desc}'\n\n"
@@ -112,16 +177,22 @@ def build_video_mode_prompt(topic: Optional[str] = None, description: Optional[s
     )
 
 
-def build_repair_prompt(errors: List[str], raw_text: str) -> str:
+def build_repair_prompt(
+    errors: List[str],
+    raw_text: str,
+    characters: Optional[Sequence[Any]] = None,
+) -> str:
     """Prompt for repairing validation errors."""
     error_list = "\n".join(f"- {err}" for err in errors)
+    char_block = build_characters_block(characters)
     return (
         f"Your previous output failed validation with the following errors:\n"
         f"{error_list}\n\n"
         f"Please fix all the errors listed above and return a completely valid JSON plan.\n"
         f"Remember: the first line of caption and Instagram caption must be a hook of at most 125 characters, "
         f"narration must be natural and spoken with no filler (max ~18 words per scene, under 8s speech), "
-        f"and no readable text or split screens in visual prompts.\n"
+        f"and no readable text or split screens in visual prompts."
+        f"{char_block}\n"
         f"Previous output was:\n{raw_text}"
     )
 

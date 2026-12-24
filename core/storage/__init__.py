@@ -6,6 +6,7 @@ from typing import Optional, Union
 
 from core.storage.base import StorageBackend
 from core.storage.sqlite_local import LocalSQLiteStorage
+from core.storage.supabase_rest import SupabaseRESTStorage
 
 _default_storage: Optional[StorageBackend] = None
 
@@ -31,6 +32,7 @@ def get_storage(
 __all__ = [
     "StorageBackend",
     "LocalSQLiteStorage",
+    "SupabaseRESTStorage",
     "get_storage",
     "set_default_storage",
 ]
