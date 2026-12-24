@@ -17,5 +17,6 @@ runs/
 # Frontend app (web/): ignore dependencies/build output, keep JSON config & lockfile
 web/node_modules/
 web/dist/
+web/*.tsbuildinfo
 !web/*.json
 !web/src/**/*.json
