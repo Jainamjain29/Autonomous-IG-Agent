@@ -13,3 +13,9 @@ runs/
 *.exe
 # Insight Agent metric dictionary seeds are versioned source, not data.
 !insight/seeds/*.json
+
+# Frontend app (web/): ignore dependencies/build output, keep JSON config & lockfile
+web/node_modules/
+web/dist/
+!web/*.json
+!web/src/**/*.json
