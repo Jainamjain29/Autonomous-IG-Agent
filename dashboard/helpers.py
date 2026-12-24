@@ -426,6 +426,30 @@ def load_json_file(path: Path) -> Dict[str, Any]:
         return {}
 
 
+def load_clip_metadata(run_dir: Path) -> List[Dict[str, Any]]:
+    """Load per-scene clip metadata (model, layout_violations) from video_gen/clips.json."""
+    clips_data = load_json_file(run_dir / "video_gen" / "clips.json")
+    raw_clips = clips_data.get("clips")
+    if not isinstance(raw_clips, list):
+        return []
+    fallback_model = clips_data.get("google_video_model")
+    result: List[Dict[str, Any]] = []
+    for idx, clip in enumerate(raw_clips, start=1):
+        if not isinstance(clip, dict):
+            continue
+        model = clip.get("model") or fallback_model
+        result.append(
+            {
+                "scene_id": clip.get("scene_id", idx),
+                "model": str(model).strip() if model else "",
+                "provider": str(clip.get("provider") or clips_data.get("engine") or "").strip(),
+                "duration_s": clip.get("duration_s"),
+                "layout_violations": clip.get("layout_violations"),
+            }
+        )
+    return result
+
+
 def extract_plan_fields(plan_data: Dict[str, Any]) -> Dict[str, str]:
     """Extract editable caption, hashtags, and YouTube metadata from content/plan.json."""
     platform_text = plan_data.get("platform_text") if isinstance(plan_data.get("platform_text"), dict) else {}

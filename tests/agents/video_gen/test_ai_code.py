@@ -17,6 +17,7 @@ from core.testing import FakeLLM
 from agents.video_gen.providers import ai_code as ai_code_module
 from agents.video_gen.providers.ai_code import (
     AICodeProvider,
+    check_scene_layout,
     has_requested_character,
     validate_character_svg,
 )
@@ -51,13 +52,13 @@ VALID_HTML = """<!DOCTYPE html>
       background: #0f172a;
       color: #f8fafc;
       overflow: hidden;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
+      position: relative;
       font-family: system-ui, sans-serif;
     }
     #box {
+      position: absolute;
+      left: 362px;
+      top: 525px;
       width: 300px;
       height: 300px;
       background: #3b82f6;
@@ -66,12 +67,15 @@ VALID_HTML = """<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <div id="box"></div>
+  <div data-role="background" style="position:absolute;inset:0;background:#0f172a;"></div>
+  <div id="box" data-role="subject"></div>
   <script>
     window.renderFrame = function(t) {
       var box = document.getElementById('box');
       if (box) {
-        box.style.transform = 'rotate(' + (t * 45) + 'deg)';
+        var dx = Math.sin(t * 3.1) * 90;
+        var dy = Math.cos(t * 2.3) * 40;
+        box.style.transform = 'translate(' + dx + 'px, ' + dy + 'px) rotate(' + (t * 110) + 'deg)';
       }
     };
   </script>
@@ -120,6 +124,7 @@ class TestAICodeProvider(unittest.TestCase):
             return _Resp({"html": VALID_HTML})
 
         with mock.patch.object(ai_code_module, "complete", side_effect=fake_complete), \
+             mock.patch.object(ai_code_module, "check_scene_layout", return_value=[]), \
              mock.patch.object(AICodeProvider, "_render_html_to_mp4") as mock_render, \
              mock.patch.object(ai_code_module, "probe_video", return_value=(2.0, 1080, 1920)):
             provider = AICodeProvider()
@@ -194,12 +199,13 @@ class TestAICodeProvider(unittest.TestCase):
         out_mp4 = self.agent_dir / "clips" / "scene_net.mp4"
         scene = {"id": 1, "visual_prompt": "Network test", "duration_hint_s": 2.0}
 
-        clip_info = provider.generate(
-            scene=scene,
-            character=character,
-            out_path=out_mp4,
-            target={"fps": 5, "duration_s": 2.0, "width": 1080, "height": 1920},
-        )
+        with mock.patch.object(ai_code_module, "check_scene_layout", return_value=[]):
+            clip_info = provider.generate(
+                scene=scene,
+                character=character,
+                out_path=out_mp4,
+                target={"fps": 5, "duration_s": 2.0, "width": 1080, "height": 1920},
+            )
         self.assertTrue(out_mp4.exists())
         self.assertEqual(clip_info.width, 1080)
 
@@ -288,8 +294,8 @@ class TestAICodeProvider(unittest.TestCase):
         run_ctx = {"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}
         provider.prepare(run_ctx=run_ctx, character=character)
 
-        html_slot_scene1 = VALID_HTML.replace('<div id="box"></div>', '<div id="box">{{CHARACTER}}</div>')
-        html_slot_scene2 = VALID_HTML.replace('<div id="box"></div>', '<div id="box" class="scene2">{{CHARACTER}}</div>')
+        html_slot_scene1 = VALID_HTML.replace('<div id="box" data-role="subject"></div>', '<div id="box" data-role="subject">{{CHARACTER}}</div>')
+        html_slot_scene2 = VALID_HTML.replace('<div id="box" data-role="subject"></div>', '<div id="box" data-role="subject" class="scene2">{{CHARACTER}}</div>')
 
         self.fake.set_response("video_gen", {"html": html_slot_scene1})
         out1 = self.agent_dir / "clips" / "scene_1.mp4"
@@ -429,10 +435,11 @@ class TestAICodeProvider(unittest.TestCase):
         self.assertTrue((fresh_agent_dir / "design_kit.json").exists())
 
         # Scene HTML containing leftover {{CHARACTER}} must have it stripped and prompt must not mention it
-        html_with_leftover = VALID_HTML.replace('<div id="box"></div>', '<div id="box">{{CHARACTER}}</div>')
+        html_with_leftover = VALID_HTML.replace('<div id="box" data-role="subject"></div>', '<div id="box" data-role="subject">{{CHARACTER}}</div>')
         self.fake.set_response("video_gen", {"html": html_with_leftover})
         out_mp4 = self.agent_dir / "clips" / "scene_nochar.mp4"
-        with mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+        with mock.patch.object(ai_code_module, "check_scene_layout", return_value=[]), \
+             mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
              mock.patch.object(ai_code_module, "probe_video", return_value=(2.0, 1080, 1920)):
             provider.generate(
                 scene={"id": 1, "visual_prompt": "Abstract rising chart", "narration": "Growth accelerates"},
@@ -581,7 +588,8 @@ class TestAICodeProvider(unittest.TestCase):
         self.assertEqual(saved_kit["lighting"], "Dramatic neon rim light")
 
         self.fake.set_response("video_gen", {"html": VALID_HTML})
-        with mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+        with mock.patch.object(ai_code_module, "check_scene_layout", return_value=[]), \
+             mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
              mock.patch.object(ai_code_module, "probe_video", return_value=(3.0, 1080, 1920)):
             provider.generate(
                 scene={"id": 1, "visual_prompt": "Gear turning", "narration": "Momentum builds"},
@@ -600,6 +608,10 @@ class TestAICodeProvider(unittest.TestCase):
             "4 words",
             "64 px",
             "0.5 s",
+            'data-role="subject"',
+            'data-role="background"',
+            "20%",
+            "1.0 s",
             "Matte charcoal blueprint grid",
             "4px bold monoline",
             "Dramatic neon rim light",
@@ -654,7 +666,8 @@ class TestAICodeProvider(unittest.TestCase):
         character = CharacterModel.build(description="Timer bot")
         provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
         self.fake.set_response("video_gen", {"html": VALID_HTML})
-        with mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+        with mock.patch.object(ai_code_module, "check_scene_layout", return_value=[]), \
+             mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
              mock.patch.object(ai_code_module, "probe_video", return_value=(2.0, 1080, 1920)):
             provider.generate(
                 scene={"id": "timed_1", "visual_prompt": "Clock", "narration": "Tick tock"},
@@ -667,6 +680,322 @@ class TestAICodeProvider(unittest.TestCase):
         self.assertIn("render_time_s", timing)
         self.assertGreaterEqual(timing["llm_time_s"], 0.0)
         self.assertGreaterEqual(timing["render_time_s"], 0.0)
+        self.assertEqual(provider.last_scene_models.get("timed_1"), "fake-model")
+
+    def test_layout_repair_loop_feeds_violations_and_keeps_fewest(self):
+        """Repair loop feeds exact violations back, runs up to 2 repairs, keeps best attempt, records model & layout."""
+        html_a0 = VALID_HTML.replace("</body>", "<!-- v0 --></body>")
+        html_a1 = VALID_HTML.replace("</body>", "<!-- v1 --></body>")
+        html_a2 = VALID_HTML.replace("</body>", "<!-- v2 --></body>")
+
+        class _Resp:
+            def __init__(self, data, model):
+                self.data = data
+                self.text = json.dumps(data)
+                self.model = model
+
+        llm_calls = []
+        responses = [
+            _Resp(VALID_DESIGN_KIT, "kit-model"),
+            _Resp({"html": html_a0}, "model-attempt-0"),
+            _Resp({"html": html_a1}, "model-attempt-1"),
+            _Resp({"html": html_a2}, "model-attempt-2"),
+        ]
+
+        def fake_complete(*args, **kwargs):
+            llm_calls.append(kwargs)
+            return responses[len(llm_calls) - 1]
+
+        layout_results = [
+            ["v0-err1: font < 64px", "v0-err2: > 4 words", "v0-err3: subtitle zone"],  # attempt 0 -> 3 violations
+            ["v1-err1: slight overflow"],                                                # attempt 1 -> 1 violation (BEST)
+            ["v2-err1: missing subject", "v2-err2: static stretch"],                     # attempt 2 -> 2 violations
+        ]
+
+        with mock.patch.object(ai_code_module, "complete", side_effect=fake_complete), \
+             mock.patch.object(ai_code_module, "check_scene_layout", side_effect=layout_results) as mock_check, \
+             mock.patch.object(AICodeProvider, "_render_html_to_mp4") as mock_render, \
+             mock.patch.object(ai_code_module, "probe_video", return_value=(4.0, 1080, 1920)):
+            provider = AICodeProvider()
+            character = CharacterModel.build(description="Robot")
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
+            provider.generate(
+                scene={"id": "rep_1", "visual_prompt": "Test repair", "duration_hint_s": 4.0},
+                character=character,
+                out_path=self.agent_dir / "clips" / "rep_1.mp4",
+            )
+
+        # 1 prepare + 1 initial scene + 2 repairs = 4 total LLM calls
+        self.assertEqual(len(llm_calls), 4)
+        self.assertEqual(mock_check.call_count, 3)
+        mock_render.assert_called_once()
+
+        # Repair 1 received exact attempt 0 violations
+        rep1_msg = llm_calls[2]["messages"][-1]["content"]
+        self.assertIn("v0-err1: font < 64px", rep1_msg)
+        self.assertIn("v0-err2: > 4 words", rep1_msg)
+        self.assertIn("v0-err3: subtitle zone", rep1_msg)
+
+        # Repair 2 received exact attempt 1 violations
+        rep2_msg = llm_calls[3]["messages"][-1]["content"]
+        self.assertIn("v1-err1: slight overflow", rep2_msg)
+
+        # Attempt 1 (fewest violations = 1) must be kept and written to disk
+        saved_html = (self.agent_dir / "scenes" / "rep_1.html").read_text(encoding="utf-8")
+        self.assertIn("<!-- v1 -->", saved_html)
+        self.assertEqual(provider.last_scene_models["rep_1"], "model-attempt-1")
+
+        layout = provider.last_scene_layout["rep_1"]
+        self.assertEqual(len(layout["violations_before"]), 3)
+        self.assertEqual(layout["violations_after"], ["v1-err1: slight overflow"])
+        self.assertEqual(layout["repair_attempts"], 2)
+        self.assertEqual(layout["attempt_counts"], [3, 1, 2])
+        self.assertEqual(layout["kept_attempt"], 1)
+
+    def test_layout_repair_loop_stops_early_when_fixed(self):
+        """If repair attempt 1 yields 0 violations, repair loop stops early without calling attempt 2."""
+        class _Resp:
+            def __init__(self, data, model):
+                self.data = data
+                self.text = json.dumps(data)
+                self.model = model
+
+        responses = [
+            _Resp(VALID_DESIGN_KIT, "kit-model"),
+            _Resp({"html": VALID_HTML.replace("</body>", "<!-- bad --></body>")}, "model-bad"),
+            _Resp({"html": VALID_HTML.replace("</body>", "<!-- fixed --></body>")}, "model-fixed"),
+        ]
+        call_idx = {"n": 0}
+
+        def fake_complete(*args, **kwargs):
+            r = responses[call_idx["n"]]
+            call_idx["n"] += 1
+            return r
+
+        with mock.patch.object(ai_code_module, "complete", side_effect=fake_complete), \
+             mock.patch.object(ai_code_module, "check_scene_layout", side_effect=[["v0: too small"], []]), \
+             mock.patch.object(AICodeProvider, "_render_html_to_mp4"), \
+             mock.patch.object(ai_code_module, "probe_video", return_value=(3.0, 1080, 1920)):
+            provider = AICodeProvider()
+            character = CharacterModel.build(description="Robot")
+            provider.prepare(run_ctx={"run_dir": str(self.run_dir), "agent_dir": self.agent_dir}, character=character)
+            provider.generate(
+                scene={"id": "rep_early", "visual_prompt": "Early stop", "duration_hint_s": 3.0},
+                character=character,
+                out_path=self.agent_dir / "clips" / "rep_early.mp4",
+            )
+
+        self.assertEqual(call_idx["n"], 3)
+        self.assertEqual(provider.last_scene_models["rep_early"], "model-fixed")
+        layout = provider.last_scene_layout["rep_early"]
+        self.assertEqual(layout["violations_before"], ["v0: too small"])
+        self.assertEqual(layout["violations_after"], [])
+        self.assertEqual(layout["repair_attempts"], 1)
+        self.assertEqual(layout["attempt_counts"], [1, 0])
+        self.assertEqual(layout["kept_attempt"], 1)
+
+
+class TestCheckSceneLayoutRealChromium(unittest.TestCase):
+    """Real Playwright Chromium tests verifying check_scene_layout catches every violation type."""
+
+    @staticmethod
+    def _scene(body_html: str, js_body: str = "", extra_style: str = "") -> str:
+        return f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    html, body {{
+      margin: 0;
+      padding: 0;
+      width: 1080px;
+      height: 1920px;
+      background: #0f172a;
+      color: #f8fafc;
+      overflow: hidden;
+      position: relative;
+      font-family: Arial, sans-serif;
+    }}
+    {extra_style}
+  </style>
+</head>
+<body>
+  <div data-role="background" style="position:absolute;inset:0;background:linear-gradient(#0f172a,#1e293b);"></div>
+  {body_html}
+  <script>
+    window.renderFrame = function(t) {{
+      {js_body}
+    }};
+  </script>
+</body>
+</html>"""
+
+    def test_compliant_animated_scene_passes(self):
+        html = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:220px;top:400px;width:500px;height:400px;">'
+                '  <div id="orb" style="width:180px;height:180px;border-radius:50%;background:#3b82f6;margin:0 auto;"></div>'
+                '  <div style="margin-top:40px;font-size:72px;font-weight:bold;text-align:center;">Fast AI</div>'
+                '</div>'
+                '<div data-role="background" style="position:absolute;left:0;top:1100px;width:1080px;height:140px;background:#1e293b;opacity:0.4;"></div>'
+            ),
+            js_body=(
+                "var o = document.getElementById('orb');"
+                "o.style.transform = 'translate(' + (Math.sin(t * 3.0) * 140) + 'px,' + (Math.cos(t * 2.5) * 35) + 'px) rotate(' + (t * 90) + 'deg)';"
+            ),
+        )
+        violations = check_scene_layout(html, duration_s=3.0)
+        self.assertEqual(violations, [], msg=f"Expected clean pass, got: {violations}")
+
+    def test_catches_small_font_and_scaled_font_under_64px(self):
+        html_small = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:150px;top:400px;width:650px;height:400px;">'
+                '  <div id="mover" style="width:200px;height:200px;background:#3b82f6;"></div>'
+                '  <div style="font-size:48px;">Too Small</div>'
+                '</div>'
+            ),
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        v_small = check_scene_layout(html_small, duration_s=2.0)
+        self.assertTrue(any("font-size" in v and "64px" in v for v in v_small), msg=v_small)
+
+        # Scaled-down 100px font -> effective 50px < 64px
+        html_scaled = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:150px;top:400px;width:650px;height:400px;">'
+                '  <div id="mover" style="width:200px;height:200px;background:#3b82f6;"></div>'
+                '  <div style="font-size:100px;transform:scale(0.5);transform-origin:top left;">Scaled Text</div>'
+                '</div>'
+            ),
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        v_scaled = check_scene_layout(html_scaled, duration_s=2.0)
+        self.assertTrue(any("50.0px" in v and "64px" in v for v in v_scaled), msg=v_scaled)
+
+        # SVG <text> under effective 64px
+        html_svg = self._scene(
+            body_html=(
+                '<svg data-role="subject" viewBox="0 0 1080 1920" width="1080" height="1920" style="position:absolute;left:0;top:0;">'
+                '  <g data-role="subject">'
+                '    <rect id="mover" x="300" y="450" width="220" height="220" fill="#3b82f6"/>'
+                '    <text x="200" y="800" font-size="40" fill="#ffffff">Tiny SVG</text>'
+                '  </g>'
+                '</svg>'
+            ),
+            js_body="document.getElementById('mover').setAttribute('x', 200 + Math.sin(t * 3) * 180);",
+        )
+        v_svg = check_scene_layout(html_svg, duration_s=2.0)
+        self.assertTrue(any("font-size" in v and "64px" in v for v in v_svg), msg=v_svg)
+
+    def test_catches_too_many_words(self):
+        html = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:120px;top:380px;width:780px;height:500px;">'
+                '  <div id="mover" style="width:160px;height:160px;background:#3b82f6;"></div>'
+                '  <div style="font-size:70px;">One Two Three Four Five</div>'
+                '</div>'
+            ),
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 180) + 'px)';",
+        )
+        violations = check_scene_layout(html, duration_s=2.0)
+        self.assertTrue(any("5 words" in v and "max 4" in v for v in violations), msg=violations)
+
+    def test_catches_text_outside_safe_zone(self):
+        html_left = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:0;top:400px;width:800px;height:400px;">'
+                '  <div id="mover" style="margin-left:250px;width:200px;height:200px;background:#3b82f6;"></div>'
+                '  <div style="position:absolute;left:10px;top:250px;font-size:72px;">Left Edge</div>'
+                '</div>'
+            ),
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        v_left = check_scene_layout(html_left, duration_s=2.0)
+        self.assertTrue(any("safe text zone" in v for v in v_left), msg=v_left)
+
+        html_right = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:100px;top:400px;width:980px;height:400px;">'
+                '  <div id="mover" style="width:200px;height:200px;background:#3b82f6;"></div>'
+                '  <div style="position:absolute;left:720px;top:250px;font-size:72px;white-space:nowrap;">Way Right</div>'
+                '</div>'
+            ),
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        v_right = check_scene_layout(html_right, duration_s=2.0)
+        self.assertTrue(any("safe text zone" in v for v in v_right), msg=v_right)
+
+    def test_catches_missing_and_out_of_bounds_subject(self):
+        html_missing = self._scene(
+            body_html='<div id="mover" style="position:absolute;left:300px;top:500px;width:250px;height:250px;background:#3b82f6;"></div>',
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        v_missing = check_scene_layout(html_missing, duration_s=2.0)
+        self.assertTrue(any('missing visible [data-role="subject"]' in v for v in v_missing), msg=v_missing)
+
+        html_oob = self._scene(
+            body_html='<div id="mover" data-role="subject" style="position:absolute;left:300px;top:150px;width:250px;height:250px;background:#3b82f6;"></div>',
+            js_body="document.getElementById('mover').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        v_oob = check_scene_layout(html_oob, duration_s=2.0)
+        self.assertTrue(any('[data-role="subject"]' in v and "y=270..1080" in v for v in v_oob), msg=v_oob)
+
+    def test_catches_non_background_element_in_subtitle_zone(self):
+        html = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:300px;top:450px;width:300px;height:300px;background:#3b82f6;"></div>'
+                '<div id="intruder" style="position:absolute;left:200px;top:1120px;width:400px;height:80px;background:#ef4444;"></div>'
+            ),
+            js_body="document.getElementById('subj').style.transform = 'translateX(' + (Math.sin(t * 3) * 150) + 'px)';",
+        )
+        violations = check_scene_layout(html, duration_s=2.0)
+        self.assertTrue(any("subtitle zone" in v and "#intruder" in v for v in violations), msg=violations)
+
+    def test_catches_squashed_element_under_20_percent(self):
+        # CSS scaleX(0.05) squashing a 300x300 div (checked at t=1.5s inside 3.0s clip)
+        html_css = self._scene(
+            body_html=(
+                '<div id="subj" data-role="subject" style="position:absolute;left:250px;top:450px;width:400px;height:350px;">'
+                '  <div id="mover" style="width:300px;height:300px;background:#3b82f6;"></div>'
+                '</div>'
+            ),
+            js_body=(
+                "var m = document.getElementById('mover');"
+                "m.style.transform = 'translateX(' + (Math.sin(t * 3) * 100) + 'px) scaleX(0.05)';"
+            ),
+        )
+        v_css = check_scene_layout(html_css, duration_s=3.0)
+        self.assertTrue(any("squashed" in v for v in v_css), msg=v_css)
+
+        # SVG scale(0.05, 1) squashing a circle inside <g>
+        html_svg = self._scene(
+            body_html=(
+                '<svg viewBox="0 0 1080 1920" width="1080" height="1920" style="position:absolute;left:0;top:0;">'
+                '  <g id="globe" data-role="subject" transform="translate(500,650)">'
+                '    <circle id="ring" cx="0" cy="0" r="140" fill="#3b82f6"/>'
+                '  </g>'
+                '</svg>'
+            ),
+            js_body=(
+                "var g = document.getElementById('globe');"
+                "g.setAttribute('transform', 'translate(' + (500 + Math.sin(t * 3) * 120) + ',650) scale(0.05, 1)');"
+            ),
+        )
+        v_svg = check_scene_layout(html_svg, duration_s=3.0)
+        self.assertTrue(any("squashed" in v for v in v_svg), msg=v_svg)
+
+    def test_catches_static_stretch_over_1s(self):
+        html = self._scene(
+            body_html='<div id="subj" data-role="subject" style="position:absolute;left:300px;top:450px;width:300px;height:300px;background:#3b82f6;"></div>',
+            js_body=(
+                "var s = document.getElementById('subj');"
+                "var x = t < 1.0 ? t * 200 : 200;"
+                "s.style.transform = 'translateX(' + x + 'px)';"
+            ),
+        )
+        violations = check_scene_layout(html, duration_s=3.0)
+        self.assertTrue(any("static stretch" in v for v in violations), msg=violations)
 
 
 if __name__ == "__main__":

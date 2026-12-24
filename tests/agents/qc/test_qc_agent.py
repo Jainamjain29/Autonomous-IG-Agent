@@ -210,6 +210,73 @@ class TestQCAgent(unittest.TestCase):
         self.assertEqual(checks_by_name["video_scene_freeze"]["severity"], "warn")
         self.assertIn("Scene 1 frozen for 0.85s (> 0.30s)", checks_by_name["video_scene_freeze"]["detail"])
 
+    def test_scene_layout_warning_does_not_fail_qc(self):
+        spec = RunSpec(mode="generate", platforms=["instagram"])
+        run_id, run_dir = self._setup_run(spec, self.valid_plan, self.valid_video, self.valid_srt)
+        vg_dir = run_dir / "video_gen"
+        vg_dir.mkdir(parents=True, exist_ok=True)
+        (vg_dir / "clips.json").write_text(
+            json.dumps({
+                "engine": "ai_code",
+                "clips": [
+                    {
+                        "scene_id": 1,
+                        "path": "video_gen/clips/scene_1.mp4",
+                        "duration_s": 3.0,
+                        "width": 1080,
+                        "height": 1920,
+                        "provider": "ai_code",
+                        "layout_violations": ["t=50%: font-size 40.0px < 64px"],
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        res = QCAgent().run(AgentTask(run_id=run_id, run_dir=str(run_dir), spec=spec))
+        self.assertEqual(res.status, "ok")
+        report = json.loads((run_dir / "qc" / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["passed"])
+        checks_by_name = {c["name"]: c for c in report["checks"]}
+        self.assertIn("video_scene_layout", checks_by_name)
+        layout_chk = checks_by_name["video_scene_layout"]
+        self.assertFalse(layout_chk["passed"])
+        self.assertEqual(layout_chk["severity"], "warn")
+        self.assertIn("Scene 1", layout_chk["detail"])
+        self.assertIn("font-size 40.0px < 64px", layout_chk["detail"])
+
+    def test_scene_layout_clean_passes(self):
+        spec = RunSpec(mode="generate", platforms=["instagram"])
+        run_id, run_dir = self._setup_run(spec, self.valid_plan, self.valid_video, self.valid_srt)
+        vg_dir = run_dir / "video_gen"
+        vg_dir.mkdir(parents=True, exist_ok=True)
+        (vg_dir / "clips.json").write_text(
+            json.dumps({
+                "engine": "ai_code",
+                "clips": [
+                    {
+                        "scene_id": 1,
+                        "path": "video_gen/clips/scene_1.mp4",
+                        "duration_s": 3.0,
+                        "width": 1080,
+                        "height": 1920,
+                        "provider": "ai_code",
+                        "layout_violations": [],
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        res = QCAgent().run(AgentTask(run_id=run_id, run_dir=str(run_dir), spec=spec))
+        self.assertEqual(res.status, "ok")
+        report = json.loads((run_dir / "qc" / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["passed"])
+        layout_chk = {c["name"]: c for c in report["checks"]}["video_scene_layout"]
+        self.assertTrue(layout_chk["passed"])
+        self.assertEqual(layout_chk["severity"], "warn")
+        self.assertEqual(layout_chk["detail"], "All scenes passed layout checks")
+
     def test_existing_video_mode(self):
         # In existing video mode: spec.mode = "video", video_path specified in spec
         spec = RunSpec(mode="video", video_path=str(self.valid_video), platforms=["instagram"])

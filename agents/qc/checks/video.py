@@ -417,3 +417,50 @@ def check_scene_freeze(
         "severity": "warn",
         "detail": f"All scenes within freeze threshold (<= {threshold_s:.2f}s)",
     }
+
+
+def check_scene_layout_violations(
+    clips_data: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """W: warn if any generated scene clip has remaining layout check violations."""
+    if not isinstance(clips_data, dict):
+        return {
+            "name": "video_scene_layout",
+            "passed": True,
+            "severity": "warn",
+            "detail": "All scenes passed layout checks",
+        }
+
+    clips = clips_data.get("clips")
+    if not isinstance(clips, list) or not clips:
+        return {
+            "name": "video_scene_layout",
+            "passed": True,
+            "severity": "warn",
+            "detail": "All scenes passed layout checks",
+        }
+
+    offending: List[str] = []
+    for clip in clips:
+        if not isinstance(clip, dict):
+            continue
+        violations = clip.get("layout_violations")
+        if isinstance(violations, list) and violations:
+            sid = clip.get("scene_id", "unknown")
+            msgs = "; ".join(str(v) for v in violations)
+            offending.append(f"Scene {sid}: {msgs}")
+
+    if offending:
+        return {
+            "name": "video_scene_layout",
+            "passed": False,
+            "severity": "warn",
+            "detail": " | ".join(offending),
+        }
+
+    return {
+        "name": "video_scene_layout",
+        "passed": True,
+        "severity": "warn",
+        "detail": "All scenes passed layout checks",
+    }

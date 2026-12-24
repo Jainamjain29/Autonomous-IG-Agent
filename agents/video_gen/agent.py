@@ -284,6 +284,30 @@ class VideoGenAgent(BaseAgent):
             raw = timings_map.get(scene_id)
             return dict(raw) if isinstance(raw, dict) else {}
 
+        def _read_scene_model(scene_id: Any) -> Optional[str]:
+            models_map = getattr(engine, "last_scene_models", None)
+            if not isinstance(models_map, dict):
+                return None
+            lock = getattr(engine, "_timings_lock", None)
+            if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+                with lock:
+                    raw = models_map.get(scene_id)
+            else:
+                raw = models_map.get(scene_id)
+            return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+        def _read_scene_layout(scene_id: Any) -> Optional[Dict[str, Any]]:
+            layout_map = getattr(engine, "last_scene_layout", None)
+            if not isinstance(layout_map, dict):
+                return None
+            lock = getattr(engine, "_timings_lock", None)
+            if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+                with lock:
+                    raw = layout_map.get(scene_id)
+                    return dict(raw) if isinstance(raw, dict) else None
+            raw = layout_map.get(scene_id)
+            return dict(raw) if isinstance(raw, dict) else None
+
         for idx, item in enumerate(scene_plan):
             scene_id = item["scene_id"]
             existing_valid_path = item["existing_valid_path"]
@@ -357,6 +381,21 @@ class VideoGenAgent(BaseAgent):
                     if "render_time_s" in timings:
                         clip_record["render_time_s"] = timings["render_time_s"]
                         event_data["render_time_s"] = timings["render_time_s"]
+
+                    model_name = _read_scene_model(scene_id)
+                    if model_name is not None:
+                        clip_record["model"] = model_name
+                        event_data["model"] = model_name
+
+                    layout_info = _read_scene_layout(scene_id)
+                    if layout_info is not None:
+                        violations_after = layout_info.get("violations_after", [])
+                        if not isinstance(violations_after, list):
+                            violations_after = []
+                        clip_record["layout_violations"] = list(violations_after)
+                        clip_record["layout_check"] = layout_info
+                        event_data["layout_violations"] = list(violations_after)
+                        event_data["layout_check"] = layout_info
 
                     _locked_event("video_gen_clip_created", event_data)
                     return idx, clip_record, None, None

@@ -770,6 +770,46 @@ class TestDashboardAppTest(unittest.TestCase):
         text = self._collect_all_text(at)
         self.assertIn("https://www.instagram.com/reel/ABC123/", text)
 
+    def test_runs_page_displays_per_scene_models_from_clips_json(self) -> None:
+        run_id = _seed_run(self.runs_dir, status="PENDING_APPROVAL", qc_passed=True)
+        run_dir = get_run_dir(run_id, base_dir=self.runs_dir)
+        video_dir = run_dir / "video_gen"
+        video_dir.mkdir(parents=True, exist_ok=True)
+        clips_payload = {
+            "engine": "ai_code",
+            "cost_usd": None,
+            "clips": [
+                {
+                    "scene_id": 1,
+                    "path": "video_gen/clips/scene_1.mp4",
+                    "model": "gemini-3-flash-preview",
+                    "provider": "ai_code",
+                    "layout_violations": ["text_overflow"],
+                },
+                {
+                    "scene_id": 2,
+                    "path": "video_gen/clips/scene_2.mp4",
+                    "model": "gemini-3.5-flash",
+                    "provider": "ai_code",
+                    "layout_violations": [],
+                },
+            ],
+        }
+        (video_dir / "clips.json").write_text(json.dumps(clips_payload, indent=2), encoding="utf-8")
+
+        at = AppTest.from_file(APP_PATH, default_timeout=15)
+        at.run()
+        at.sidebar.radio[0].set_value("Runs & Approval").run()
+        self.assertEqual(len(at.exception), 0)
+
+        text = self._collect_all_text(at)
+        self.assertIn("Scene 1", text)
+        self.assertIn("gemini-3-flash-preview", text)
+        self.assertIn("Scene 2", text)
+        self.assertIn("gemini-3.5-flash", text)
+        self.assertIn("layout violations: 1", text)
+        self.assertIn("cost unknown", text)
+
     def test_ai_settings_page_embeds_cleanly(self) -> None:
         at = AppTest.from_file(APP_PATH, default_timeout=20)
         at.run()

@@ -178,6 +178,295 @@ class TestLLMGateway(unittest.TestCase):
         res3 = _extract_and_parse_json(conversational)
         self.assertEqual(res3, {"color": "blue"})
 
+    def test_gemini_header_auth_no_url_key_and_redaction_on_connection_error(self):
+        """Item 3: Gemini uses x-goog-api-key header, no ?key= in URL, and redacts secrets in errors & DB."""
+        from unittest import mock
+        import requests
+        from core.llm.providers import _call_gemini_rest, redact_secrets
+
+        fake_key = "AQ.FakeSecretKey1234567890abcdef"
+        leaked_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={fake_key}"
+        conn_err = requests.exceptions.ConnectionError(f"Failed to connect to {leaked_url} using {fake_key}")
+
+        # Direct _call_gemini_rest test
+        with mock.patch("core.llm.providers.requests.post", side_effect=conn_err) as mock_post:
+            with self.assertRaises(LLMError) as ctx:
+                _call_gemini_rest(
+                    model="gemini-3-flash-preview",
+                    messages=[{"role": "user", "content": "hi"}],
+                    api_key=fake_key,
+                )
+
+            called_args, called_kwargs = mock_post.call_args
+            called_url = called_args[0]
+            self.assertNotIn("key=", called_url)
+            self.assertNotIn(fake_key, called_url)
+            self.assertEqual(called_kwargs["headers"]["x-goog-api-key"], fake_key)
+            self.assertNotIn(fake_key, str(ctx.exception))
+            self.assertIn("***REDACTED***", str(ctx.exception))
+
+        # Full gateway test: verify raised error AND DB error row contain no trace of fake_key
+        with mock.patch("core.llm.providers.requests.post", side_effect=conn_err), \
+             mock.patch("core.llm.gateway.time.sleep"):
+            with self.assertRaises(LLMError) as gw_ctx:
+                complete(
+                    agent="video_gen",
+                    messages=[{"role": "user", "content": "hi"}],
+                    provider="gemini",
+                    model="gemini-3-flash-preview",
+                    api_key=fake_key,
+                    backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                    db_path=self.db_path,
+                )
+        self.assertNotIn(fake_key, str(gw_ctx.exception))
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute("SELECT success, error FROM llm_calls ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], 0)
+            self.assertIsNotNone(row[1])
+            self.assertNotIn(fake_key, row[1])
+        finally:
+            conn.close()
+
+        # Verify pattern redaction helper for common key formats
+        sample = (
+            "a=AIzaSyDummyGoogleApiKey123456789012345 "
+            "b=sk-DummyOpenAISecretKey123456789012345 "
+            "c=https://example.com/api?key=my_inline_secret&foo=1"
+        )
+        redacted = redact_secrets(sample)
+        self.assertNotIn("AIzaSyDummyGoogleApiKey123456789012345", redacted)
+        self.assertNotIn("sk-DummyOpenAISecretKey123456789012345", redacted)
+        self.assertNotIn("my_inline_secret", redacted)
+
+    def test_gemini_thinking_tokens_counted_as_output(self):
+        """Item 4: thoughtsTokenCount is added to candidatesTokenCount in tokens_out."""
+        from unittest import mock
+        from core.llm.providers import _call_gemini_rest
+
+        fake_resp = mock.Mock(status_code=200)
+        fake_resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": "OK"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 30,
+                "thoughtsTokenCount": 450,
+            },
+        }
+        with mock.patch("core.llm.providers.requests.post", return_value=fake_resp) as mock_post:
+            text, tokens_in, tokens_out = _call_gemini_rest(
+                model="gemini-3-flash-preview",
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-key-xyz",
+            )
+            self.assertNotIn("key=", mock_post.call_args[0][0])
+            self.assertEqual(mock_post.call_args[1]["headers"]["x-goog-api-key"], "test-key-xyz")
+        self.assertEqual(text, "OK")
+        self.assertEqual(tokens_in, 120)
+        self.assertEqual(tokens_out, 480)
+
+    def test_real_model_pricing_and_unknown_model_format(self):
+        """Item 4: Real prices for Gemini models; unknown model returns None and 'cost unknown'."""
+        from core.llm import pricing
+
+        # Reset cache so we always read current config/model_prices.yaml
+        pricing._PRICES_CACHE = None
+
+        # 1M input + 1M output = input_per_m + output_per_m
+        self.assertAlmostEqual(pricing.calculate_cost_usd("gemini-3-flash-preview", 1_000_000, 1_000_000), 3.50)
+        self.assertAlmostEqual(pricing.calculate_cost_usd("gemini-2.5-flash", 1_000_000, 1_000_000), 2.80)
+        self.assertAlmostEqual(pricing.calculate_cost_usd("gemini-3.5-flash-lite", 1_000_000, 1_000_000), 2.80)
+        self.assertAlmostEqual(pricing.calculate_cost_usd("gemini-3.5-flash", 1_000_000, 1_000_000), 4.50)
+        self.assertAlmostEqual(pricing.calculate_cost_usd("gemini-2.5-flash-lite", 1_000_000, 1_000_000), 0.50)
+
+        # Prefixed model name normalizes cleanly
+        self.assertAlmostEqual(pricing.calculate_cost_usd("models/gemini-3-flash-preview", 1_000_000, 0), 0.50)
+
+        # Unknown model returns None (no silent fallback) and formats cleanly
+        self.assertIsNone(pricing.calculate_cost_usd("totally-unknown-model-999", 500, 500))
+        self.assertIsNone(pricing.calculate_cost_usd("gemini-3.5-flash-custom-variant", 500, 500))
+        self.assertEqual(pricing.format_cost_usd(None), "cost unknown")
+        self.assertEqual(pricing.format_cost_usd(0.001234), "$0.001234")
+
+    def test_db_supports_null_cost_and_migrates_legacy_not_null_table(self):
+        """Item 4: llm_calls supports NULL cost_usd and migrates legacy NOT NULL tables preserving rows."""
+        from core.llm.db import init_core_db, log_llm_call
+
+        # Create a legacy DB table with cost_usd REAL NOT NULL and no user_id
+        legacy_db = Path(self.tmp_dir.name) / "legacy_core.db"
+        conn = sqlite3.connect(legacy_db)
+        try:
+            with conn:
+                conn.execute("""
+                    CREATE TABLE llm_calls (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        run_id TEXT,
+                        agent TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        tokens_in INTEGER NOT NULL,
+                        tokens_out INTEGER NOT NULL,
+                        cost_usd REAL NOT NULL,
+                        latency_ms INTEGER NOT NULL,
+                        success INTEGER NOT NULL,
+                        backup_used INTEGER NOT NULL,
+                        error TEXT
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO llm_calls (
+                        ts, run_id, agent, provider, model, tokens_in, tokens_out,
+                        cost_usd, latency_ms, success, backup_used, error
+                    ) VALUES ('2026-12-01T00:00:00+00:00', 'r1', 'content', 'gemini', 'gemini-2.5-flash', 10, 20, 0.0001, 100, 1, 0, NULL)
+                """)
+        finally:
+            conn.close()
+
+        init_core_db(legacy_db)
+        log_llm_call(
+            agent="video_gen",
+            provider="gemini",
+            model="unknown-model-xyz",
+            tokens_in=50,
+            tokens_out=100,
+            cost_usd=None,
+            latency_ms=250,
+            success=True,
+            db_path=legacy_db,
+        )
+
+        conn = sqlite3.connect(legacy_db)
+        try:
+            info = conn.execute("PRAGMA table_info(llm_calls)").fetchall()
+            cost_col = next(r for r in info if r[1] == "cost_usd")
+            self.assertEqual(cost_col[3], 0)  # notnull == 0
+
+            rows = conn.execute("SELECT model, cost_usd, user_id FROM llm_calls ORDER BY id").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0], ("gemini-2.5-flash", 0.0001, "local"))
+            self.assertEqual(rows[1], ("unknown-model-xyz", None, "local"))
+        finally:
+            conn.close()
+
+    def test_429_parse_retry_after_variants_and_gateway_retry_once(self):
+        """Item 5: Parse Retry-After / retryDelay / text delay; retry primary once before backup fallback."""
+        from unittest import mock
+        from core.llm.providers import LLMRateLimitError, _call_gemini_rest, parse_retry_after_seconds
+
+        # 1. Parsing variants
+        self.assertEqual(parse_retry_after_seconds(resp_headers={"Retry-After": "12"}), 12.0)
+        self.assertEqual(
+            parse_retry_after_seconds(
+                resp_text=json.dumps({"error": {"details": [{"retryDelay": "4.5s"}]}})
+            ),
+            4.5,
+        )
+        self.assertEqual(
+            parse_retry_after_seconds(
+                resp_text="Quota exceeded. Please retry in 12.3s."
+            ),
+            12.3,
+        )
+        self.assertIsNone(parse_retry_after_seconds(resp_text="Rate limited with no hint"))
+
+        # 2. _call_gemini_rest raises LLMRateLimitError (subclass of LLMError) with parsed delay
+        resp_429 = mock.Mock(status_code=429, headers={"Retry-After": "7"})
+        resp_429.text = '{"error": {"message": "Too many requests"}}'
+        with mock.patch("core.llm.providers.requests.post", return_value=resp_429):
+            with self.assertRaises(LLMRateLimitError) as ctx:
+                _call_gemini_rest(
+                    model="gemini-3-flash-preview",
+                    messages=[{"role": "user", "content": "hi"}],
+                    api_key="test-key-429",
+                )
+        self.assertIsInstance(ctx.exception, LLMError)
+        self.assertEqual(ctx.exception.retry_after_s, 7.0)
+
+        # 3. Gateway: primary hits 429 once, sleeps suggested delay, retries primary and succeeds
+        calls = []
+
+        def primary_recovers(**kwargs):
+            calls.append(kwargs["model"])
+            if len(calls) == 1:
+                raise LLMRateLimitError("rate limited", retry_after_s=12.0)
+            return "recovered on primary", 10, 20
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=primary_recovers), \
+             mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
+            resp = complete(
+                agent="video_gen",
+                messages=[{"role": "user", "content": "go"}],
+                provider="gemini",
+                model="gemini-3-flash-preview",
+                backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                db_path=self.db_path,
+            )
+
+        self.assertFalse(resp.backup_used)
+        self.assertEqual(resp.model, "gemini-3-flash-preview")
+        self.assertEqual(calls, ["gemini-3-flash-preview", "gemini-3-flash-preview"])
+        mock_sleep.assert_called_once_with(12.0)
+
+        # 4. Gateway: primary hits 429 twice -> sleeps once (clamped to 60s), retries once, falls back to backup
+        calls.clear()
+
+        def primary_always_429(**kwargs):
+            calls.append(kwargs["model"])
+            if kwargs["model"] == "gemini-3-flash-preview":
+                raise LLMRateLimitError("rate limited", retry_after_s=999.0)
+            return "success on backup", 15, 25
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=primary_always_429), \
+             mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
+            resp2 = complete(
+                agent="video_gen",
+                messages=[{"role": "user", "content": "go"}],
+                provider="gemini",
+                model="gemini-3-flash-preview",
+                backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                db_path=self.db_path,
+            )
+
+        self.assertTrue(resp2.backup_used)
+        self.assertEqual(resp2.model, "gemini-3.5-flash")
+        self.assertEqual(calls, ["gemini-3-flash-preview", "gemini-3-flash-preview", "gemini-3.5-flash"])
+        mock_sleep.assert_called_once_with(60.0)
+
+        # 5. Gateway: missing retry_after_s uses default 2.0s
+        calls.clear()
+
+        def primary_no_hint(**kwargs):
+            calls.append(kwargs["model"])
+            if len(calls) == 1:
+                raise LLMRateLimitError("rate limited", retry_after_s=None)
+            return "ok", 1, 1
+
+        with mock.patch("core.llm.gateway.execute_provider_call", side_effect=primary_no_hint), \
+             mock.patch("core.llm.gateway.time.sleep") as mock_sleep:
+            resp3 = complete(
+                agent="video_gen",
+                messages=[{"role": "user", "content": "go"}],
+                provider="gemini",
+                model="gemini-3-flash-preview",
+                backup={"provider": "gemini", "model": "gemini-3.5-flash"},
+                db_path=self.db_path,
+            )
+        self.assertFalse(resp3.backup_used)
+        mock_sleep.assert_called_once_with(2.0)
+
+    def test_agents_yaml_video_gen_models(self):
+        """Item 5: config/agents.yaml sets video_gen primary/backup models accurately."""
+        import yaml
+
+        cfg_path = Path(repo_root) / "config" / "agents.yaml"
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        vg = cfg["agents"]["video_gen"]
+        self.assertEqual(vg["model"], "gemini-3-flash-preview")
+        self.assertEqual(vg["backup"]["model"], "gemini-3.5-flash")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,7 @@ agents:
     # model: claude-opus-5-5
     # api_key_env: ANTHROPIC_API_KEY
     provider: gemini
-    model: gemini-3.5-flash
+    model: gemini-3-flash-preview
     temperature: 0.4
     timeout_s: 180
     max_tokens: 16000
@@ -43,7 +43,7 @@ agents:
     google_video_cost_cap_usd: 5.0
     backup:
       provider: gemini
-      model: gemini-2.5-flash
+      model: gemini-3.5-flash
       temperature: 0.4
       timeout_s: 180
       max_tokens: 16000

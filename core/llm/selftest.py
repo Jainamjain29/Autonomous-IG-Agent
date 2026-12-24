@@ -4,6 +4,7 @@ import sys
 from dotenv import load_dotenv
 
 from core.llm.gateway import complete
+from core.llm.pricing import format_cost_usd
 
 
 def run_selftest() -> int:
@@ -31,7 +32,7 @@ def run_selftest() -> int:
     print(f"Model:       {resp.model}")
     print(f"Tokens In:   {resp.tokens_in}")
     print(f"Tokens Out:  {resp.tokens_out}")
-    print(f"Cost USD:    ${resp.cost_usd:.6f}")
+    print(f"Cost USD:    {format_cost_usd(resp.cost_usd)}")
     print(f"Latency:     {resp.latency_ms} ms")
     print(f"Backup Used: {resp.backup_used}")
     print(f"Response:    {resp.text.strip()}")

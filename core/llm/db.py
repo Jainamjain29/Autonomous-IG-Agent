@@ -42,7 +42,7 @@ def init_core_db(db_path: Optional[str | Path] = None) -> Path:
                     model TEXT NOT NULL,
                     tokens_in INTEGER NOT NULL,
                     tokens_out INTEGER NOT NULL,
-                    cost_usd REAL NOT NULL,
+                    cost_usd REAL,
                     latency_ms INTEGER NOT NULL,
                     success INTEGER NOT NULL,
                     backup_used INTEGER NOT NULL,
@@ -51,8 +51,45 @@ def init_core_db(db_path: Optional[str | Path] = None) -> Path:
                 )
             """)
             cursor = conn.execute("PRAGMA table_info(llm_calls)")
-            columns = [row[1] for row in cursor.fetchall()]
-            if "user_id" not in columns:
+            table_info = cursor.fetchall()
+            col_names = [row[1] for row in table_info]
+            cost_col = next((row for row in table_info if row[1] == "cost_usd"), None)
+            if cost_col is not None and int(cost_col[3]) == 1:
+                # Migrate legacy schema where cost_usd was NOT NULL
+                has_user_id = "user_id" in col_names
+                user_id_expr = "COALESCE(user_id, 'local')" if has_user_id else "'local'"
+                conn.execute("DROP TABLE IF EXISTS llm_calls_new")
+                conn.execute("""
+                    CREATE TABLE llm_calls_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        run_id TEXT,
+                        agent TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        tokens_in INTEGER NOT NULL,
+                        tokens_out INTEGER NOT NULL,
+                        cost_usd REAL,
+                        latency_ms INTEGER NOT NULL,
+                        success INTEGER NOT NULL,
+                        backup_used INTEGER NOT NULL,
+                        error TEXT,
+                        user_id TEXT DEFAULT 'local'
+                    )
+                """)
+                conn.execute(f"""
+                    INSERT INTO llm_calls_new (
+                        id, ts, run_id, agent, provider, model, tokens_in, tokens_out,
+                        cost_usd, latency_ms, success, backup_used, error, user_id
+                    )
+                    SELECT
+                        id, ts, run_id, agent, provider, model, tokens_in, tokens_out,
+                        cost_usd, latency_ms, success, backup_used, error, {user_id_expr}
+                    FROM llm_calls
+                """)
+                conn.execute("DROP TABLE llm_calls")
+                conn.execute("ALTER TABLE llm_calls_new RENAME TO llm_calls")
+            elif "user_id" not in col_names:
                 conn.execute("ALTER TABLE llm_calls ADD COLUMN user_id TEXT DEFAULT 'local'")
     finally:
         conn.close()
@@ -65,7 +102,7 @@ def log_llm_call(
     model: str,
     tokens_in: int,
     tokens_out: int,
-    cost_usd: float,
+    cost_usd: Optional[float],
     latency_ms: int,
     success: bool,
     backup_used: bool = False,
@@ -79,8 +116,12 @@ def log_llm_call(
     Prompt and response text are intentionally excluded to protect privacy
     and keep storage light.
     """
+    from core.llm.providers import redact_secrets
+
     path = init_core_db(db_path)
     now_utc = datetime.now(timezone.utc).isoformat()
+    safe_error = redact_secrets(error) if error is not None else None
+    cost_val = None if cost_usd is None else float(cost_usd)
 
     conn = sqlite3.connect(path, timeout=10.0)
     try:
@@ -100,11 +141,11 @@ def log_llm_call(
                     model,
                     int(tokens_in),
                     int(tokens_out),
-                    float(cost_usd),
+                    cost_val,
                     int(latency_ms),
                     1 if success else 0,
                     1 if backup_used else 0,
-                    error,
+                    safe_error,
                     user_id,
                 ),
             )

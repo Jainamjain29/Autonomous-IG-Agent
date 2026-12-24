@@ -21,6 +21,7 @@ load_project_env()
 import streamlit as st
 
 from core.contracts import RunSpec
+from core.llm.pricing import format_cost_usd
 from core.pipeline import approve, publish, reject
 from core.runfolder import create_run, get_run_dir, is_pid_alive, list_runs, load_run
 from dashboard.helpers import (
@@ -36,6 +37,7 @@ from dashboard.helpers import (
     is_paid_video_engine,
     launch_background_worker,
     load_ai_settings_page,
+    load_clip_metadata,
     load_json_file,
     needs_publish_recovery,
     read_worker_log_tail,
@@ -480,6 +482,23 @@ def render_runs_page() -> None:
         st.video(str(video_path))
     else:
         st.caption("No final video file available for preview yet.")
+
+    # Per-scene model metadata from video_gen/clips.json
+    clip_meta = load_clip_metadata(run_dir)
+    if any(c.get("model") for c in clip_meta):
+        st.markdown("#### Scene Models")
+        for clip in clip_meta:
+            model_label = clip["model"] or "unknown"
+            line = f"Scene {clip['scene_id']}: `{model_label}`"
+            violations = clip.get("layout_violations")
+            if isinstance(violations, list) and violations:
+                line += f" — layout violations: {len(violations)}"
+            elif isinstance(violations, int) and violations > 0:
+                line += f" — layout violations: {violations}"
+            st.caption(line)
+    clips_json = load_json_file(run_dir / "video_gen" / "clips.json")
+    if "cost_usd" in clips_json:
+        st.caption(f"Video generation cost: {format_cost_usd(clips_json.get('cost_usd'))}")
 
     # Pre-approval editable metadata
     st.markdown("### Content Metadata")

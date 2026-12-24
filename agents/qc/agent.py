@@ -21,6 +21,7 @@ from agents.qc.checks.video import (
     check_file_size,
     check_resolution,
     check_scene_freeze,
+    check_scene_layout_violations,
     check_video_readable,
 )
 from agents.qc.critic import run_advisory_critic
@@ -151,6 +152,17 @@ class QCAgent(BaseAgent):
         ))
         if not is_existing_video:
             all_checks.append(check_scene_freeze(scene_timings))
+            clips_data: Optional[Dict[str, Any]] = None
+            clips_file = run_dir / "video_gen" / "clips.json"
+            if clips_file.is_file():
+                try:
+                    with open(clips_file, "r", encoding="utf-8") as f:
+                        loaded_clips = json.load(f)
+                    if isinstance(loaded_clips, dict):
+                        clips_data = loaded_clips
+                except Exception:
+                    clips_data = None
+            all_checks.append(check_scene_layout_violations(clips_data))
 
         all_checks.append(check_narration_coverage(
             plan_scenes or plan_data.get("script", ""),

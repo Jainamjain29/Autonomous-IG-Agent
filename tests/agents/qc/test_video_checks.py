@@ -15,6 +15,7 @@ from agents.qc.checks.video import (
     check_file_size,
     check_resolution,
     check_scene_freeze,
+    check_scene_layout_violations,
     check_video_readable,
 )
 from agents.qc.probe import ProbeData
@@ -272,6 +273,37 @@ class TestVideoChecks(unittest.TestCase):
         self.assertEqual(res_warn["severity"], "warn")
         self.assertIn("Scene 2 frozen for 0.85s (> 0.30s)", res_warn["detail"])
         self.assertIn("Scene 3 frozen for 0.45s (> 0.30s)", res_warn["detail"])
+
+    def test_scene_layout_violations_check(self):
+        # None / empty / clean clips pass with severity="warn"
+        for payload in (
+            None,
+            {},
+            {"clips": []},
+            {"clips": [{"scene_id": 1}]},
+            {"clips": [{"scene_id": 1, "layout_violations": []}]},
+        ):
+            res = check_scene_layout_violations(payload)
+            self.assertEqual(res["name"], "video_scene_layout")
+            self.assertTrue(res["passed"])
+            self.assertEqual(res["severity"], "warn")
+            self.assertEqual(res["detail"], "All scenes passed layout checks")
+
+        # Remaining violations return passed=False, severity="warn", naming scenes and details
+        res_warn = check_scene_layout_violations({
+            "clips": [
+                {"scene_id": 1, "layout_violations": []},
+                {"scene_id": "s2", "layout_violations": ["t=50%: font-size 40.0px < 64px", "t=90%: > 4 words"]},
+                {"scene_id": 3, "layout_violations": ["motion: static stretch 1.5s"]},
+            ]
+        })
+        self.assertEqual(res_warn["name"], "video_scene_layout")
+        self.assertFalse(res_warn["passed"])
+        self.assertEqual(res_warn["severity"], "warn")
+        self.assertIn("Scene s2:", res_warn["detail"])
+        self.assertIn("font-size 40.0px < 64px", res_warn["detail"])
+        self.assertIn("Scene 3:", res_warn["detail"])
+        self.assertIn("motion: static stretch 1.5s", res_warn["detail"])
 
 
 if __name__ == "__main__":

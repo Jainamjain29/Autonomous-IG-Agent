@@ -27,6 +27,7 @@ from agents.sync_merge.subtitles import (
     generate_ass_content,
     generate_srt_content,
     hold_chunk_gaps,
+    tokenize_script,
 )
 from agents.sync_merge.tts import (
     EdgeTTSProvider,
@@ -203,28 +204,39 @@ class SyncMergeAgent(BaseAgent):
             all_chunks = []
             chunk_counter = 1
 
-            # Approximate word assignment per scene based on timing windows
+            # Assign script-aligned words strictly by each scene's word count so
+            # boundary words never bleed across scenes.
+            scene_token_lists = [tokenize_script(str(s.get("narration", ""))) for s in scenes]
+            scene_word_counts = [len(toks) for toks in scene_token_lists]
+            use_count_assignment = bool(full_prompt.strip()) and len(words) == sum(scene_word_counts)
+            word_offset = 0
+
             for i, timing in enumerate(scene_timings):
                 sid = timing["scene_id"]
                 s_start = timing["start_s"]
                 s_end = timing["end_s"]
 
-                # Filter words whose midpoint or start falls within this scene window
-                scene_words = [
-                    w for w in words
-                    if (s_start - 0.10 <= w.start_s < s_end + 0.10)
-                ]
+                if use_count_assignment:
+                    count = scene_word_counts[i]
+                    scene_words = list(words[word_offset : word_offset + count])
+                    word_offset += count
+                else:
+                    # Fallback only when script text is empty or aligned count mismatches
+                    scene_words = [
+                        w for w in words
+                        if (s_start - 0.10 <= w.start_s < s_end + 0.10)
+                    ]
 
-                # Fallback if Whisper word timing shifted: generate from scene narration
-                if not scene_words:
-                    narr_words = scenes[i]["narration"].strip().split()
-                    w_dur = max(0.2, (measured_durations[i]) / max(1, len(narr_words)))
-                    for w_idx, nw in enumerate(narr_words):
-                        w_s = s_start + w_idx * w_dur
-                        w_e = min(s_end - 0.20, w_s + w_dur * 0.85)
-                        scene_words.append(TimedWord(word=nw, start_s=round(w_s, 3), end_s=round(w_e, 3)))
+                    # Fallback if Whisper word timing shifted: generate from scene narration
+                    if not scene_words:
+                        narr_words = scene_token_lists[i]
+                        w_dur = max(0.2, (measured_durations[i]) / max(1, len(narr_words)))
+                        for w_idx, nw in enumerate(narr_words):
+                            w_s = s_start + w_idx * w_dur
+                            w_e = min(s_end - 0.20, w_s + w_dur * 0.85)
+                            scene_words.append(TimedWord(word=nw, start_s=round(w_s, 3), end_s=round(w_e, 3)))
 
-                # Clamp words strictly to scene window
+                # Clamp words strictly to scene window (preserving monotonic order)
                 clamped_words = clamp_words_to_scene(scene_words, s_start, s_end)
 
                 # Chunk into 2-4 words

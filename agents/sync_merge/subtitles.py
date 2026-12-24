@@ -35,30 +35,51 @@ class SubtitleChunk:
     text: str
 
 
+def _to_milliseconds(seconds: float) -> int:
+    """Convert seconds to non-negative rounded SRT milliseconds."""
+    if seconds < 0:
+        return 0
+    return int(round(seconds * 1000))
+
+
+def _to_centiseconds(seconds: float) -> int:
+    """Convert seconds to non-negative rounded ASS centiseconds."""
+    if seconds < 0:
+        return 0
+    return int(round(seconds * 100))
+
+
+def _format_srt_ms(total_ms: int) -> str:
+    """Format integer milliseconds as standard SRT HH:MM:SS,mmm."""
+    total_ms = max(0, int(total_ms))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _format_ass_cs(total_cs: int) -> str:
+    """Format integer centiseconds as standard ASS H:MM:SS.cc."""
+    total_cs = max(0, int(total_cs))
+    hours, rem = divmod(total_cs, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    secs, centis = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
+
+
 def format_srt_timestamp(seconds: float) -> str:
     """Convert timestamp in seconds to standard SRT format HH:MM:SS,mmm."""
-    if seconds < 0:
-        seconds = 0.0
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int(round((seconds - int(seconds)) * 1000))
-    if millis >= 1000:
-        millis = 999
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+    return _format_srt_ms(_to_milliseconds(seconds))
 
 
 def format_ass_timestamp(seconds: float) -> str:
     """Convert timestamp in seconds to standard ASS format H:MM:SS.cc."""
-    if seconds < 0:
-        seconds = 0.0
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    centis = int(round((seconds - int(seconds)) * 100))
-    if centis >= 100:
-        centis = 99
-    return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
+    return _format_ass_cs(_to_centiseconds(seconds))
+
+
+def tokenize_script(text: str) -> List[str]:
+    """Tokenize script text into ordered non-whitespace words."""
+    return re.findall(r"\S+", text or "")
 
 
 def clamp_words_to_scene(
@@ -66,12 +87,26 @@ def clamp_words_to_scene(
     scene_start_s: float,
     scene_end_s: float,
 ) -> List[TimedWord]:
-    """Clamp word timestamps strictly inside their scene window."""
+    """Clamp word timestamps strictly inside their scene window in monotonic order."""
     clamped: List[TimedWord] = []
+    win_start = float(scene_start_s)
+    win_end = max(win_start, float(scene_end_s))
+    prev_end = win_start
     for w in words:
-        s = max(scene_start_s, min(w.start_s, scene_end_s))
-        e = max(s, min(w.end_s, scene_end_s))
-        clamped.append(TimedWord(word=w.word, start_s=round(s, 3), end_s=round(e, 3)))
+        s = max(win_start, prev_end, min(float(w.start_s), win_end))
+        e = max(s, min(float(w.end_s), win_end))
+        s_r = round(s, 3)
+        e_r = round(e, 3)
+        if s_r < win_start:
+            s_r = win_start
+        if s_r > win_end:
+            s_r = win_end
+        if e_r < s_r:
+            e_r = s_r
+        if e_r > win_end:
+            e_r = win_end
+        clamped.append(TimedWord(word=w.word, start_s=s_r, end_s=e_r))
+        prev_end = e_r
     return clamped
 
 
@@ -193,7 +228,7 @@ def align_words_to_script(
     Always returns every script word in exact script order with original casing and
     punctuation, using Whisper timing only, with monotonic non-negative timestamps.
     """
-    script_tokens = [tok for tok in script_text.split() if tok]
+    script_tokens = tokenize_script(script_text)
     if not script_tokens:
         return list(whisper_words)
 
@@ -410,19 +445,141 @@ def _find_two_line_split(
     return best_idx
 
 
+def _allocate_ass_word_windows_cs(
+    words: List[TimedWord],
+    chunk_start_cs: int,
+    chunk_end_cs: int,
+) -> List[Tuple[int, int, int]]:
+    """Compute non-overlapping (word_idx, start_cs, end_cs) highlight windows.
+
+    Every returned tuple satisfies start_cs < end_cs and prev_end_cs <= next_start_cs
+    within [chunk_start_cs, chunk_end_cs]. Zero-duration highlights are redistributed
+    across neighboring slack inside the chunk; if the chunk is shorter in centiseconds
+    than its word count, un-renderable 0-cs highlights are dropped while keeping the
+    full chunk text visible on active lines.
+    """
+    n = len(words)
+    available_cs = chunk_end_cs - chunk_start_cs
+    if n == 0 or available_cs <= 0:
+        return []
+
+    raw_starts = [
+        max(chunk_start_cs, min(_to_centiseconds(w.start_s), chunk_end_cs))
+        for w in words
+    ]
+    raw_starts[0] = chunk_start_cs
+    for k in range(1, n):
+        if raw_starts[k] < raw_starts[k - 1]:
+            raw_starts[k] = raw_starts[k - 1]
+
+    durs = [
+        (raw_starts[k + 1] - raw_starts[k]) if k < n - 1 else (chunk_end_cs - raw_starts[k])
+        for k in range(n)
+    ]
+
+    if available_cs < n:
+        keep = [i for i, d in enumerate(durs) if d > 0]
+        if len(keep) < available_cs:
+            for i in range(n):
+                if i not in keep:
+                    keep.append(i)
+                    if len(keep) == available_cs:
+                        break
+        kept_indices = sorted(keep[:available_cs])
+        alloc = [1] * len(kept_indices)
+        extra = available_cs - len(kept_indices)
+        if extra > 0:
+            for pos, idx in enumerate(kept_indices):
+                add = min(extra, max(0, durs[idx] - 1))
+                alloc[pos] += add
+                extra -= add
+            if extra > 0:
+                alloc[-1] += extra
+        result: List[Tuple[int, int, int]] = []
+        cursor = chunk_start_cs
+        for word_idx, dur in zip(kept_indices, alloc):
+            result.append((word_idx, cursor, cursor + dur))
+            cursor += dur
+        return result
+
+    # Pass 1: split contiguous runs of 0-cs words evenly with an adjacent word
+    # that has enough duration to give every word in the cluster at least 1 cs.
+    idx = 0
+    while idx < n:
+        if durs[idx] > 0:
+            idx += 1
+            continue
+        run_start = idx
+        while idx < n and durs[idx] == 0:
+            idx += 1
+        run_end = idx
+        run_len = run_end - run_start
+
+        if run_end < n and durs[run_end] >= run_len + 1:
+            total = durs[run_end]
+            cluster_len = run_len + 1
+            base, rem = divmod(total, cluster_len)
+            for offset in range(cluster_len):
+                durs[run_start + offset] = base + (1 if offset < rem else 0)
+        elif run_start > 0 and durs[run_start - 1] >= run_len + 1:
+            total = durs[run_start - 1]
+            cluster_len = run_len + 1
+            base, rem = divmod(total, cluster_len)
+            for offset in range(cluster_len):
+                durs[run_start - 1 + offset] = base + (1 if offset < rem else 0)
+
+    # Pass 2: borrow 1 cs from the nearest donor (>= 2 cs) for any remaining 0-cs word.
+    # Terminates because sum(durs) == available_cs >= n.
+    for k in range(n):
+        if durs[k] > 0:
+            continue
+        donor = min(
+            (j for j in range(n) if durs[j] >= 2),
+            key=lambda j: (abs(j - k), -durs[j]),
+        )
+        durs[donor] -= 1
+        durs[k] += 1
+
+    result = []
+    cursor = chunk_start_cs
+    for k, dur in enumerate(durs):
+        result.append((k, cursor, cursor + dur))
+        cursor += dur
+    return result
+
+
 def generate_srt_content(chunks: List[SubtitleChunk]) -> str:
-    """Generate standard SubRip (SRT) format text from chunks."""
+    """Generate standard SubRip (SRT) format text from chunks without overlaps."""
     if not chunks:
         return ""
 
+    valid_chunks = [c for c in chunks if c.text.strip()]
+    if not valid_chunks:
+        return ""
+
+    ordered = sorted(
+        valid_chunks,
+        key=lambda c: (_to_milliseconds(c.start_s), _to_milliseconds(c.end_s), c.chunk_index),
+    )
+
     blocks = []
-    for c in chunks:
+    prev_end_ms = 0
+    cue_num = 1
+    for i, c in enumerate(ordered):
         clean_text = c.text.strip()
-        if not clean_text:
+        start_ms = max(prev_end_ms, _to_milliseconds(c.start_s))
+        end_ms = _to_milliseconds(c.end_s)
+        if i < len(ordered) - 1:
+            next_start_ms = _to_milliseconds(ordered[i + 1].start_s)
+            if end_ms > next_start_ms:
+                end_ms = next_start_ms
+        if start_ms >= end_ms:
             continue
-        start_ts = format_srt_timestamp(c.start_s)
-        end_ts = format_srt_timestamp(c.end_s)
-        blocks.append(f"{c.chunk_index}\n{start_ts} --> {end_ts}\n{clean_text}\n")
+        start_ts = _format_srt_ms(start_ms)
+        end_ts = _format_srt_ms(end_ms)
+        blocks.append(f"{cue_num}\n{start_ts} --> {end_ts}\n{clean_text}\n")
+        prev_end_ms = end_ms
+        cue_num += 1
 
     return "\n".join(blocks).strip() + "\n" if blocks else ""
 
@@ -447,21 +604,34 @@ Style: Default,Arial,72,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
+    valid_chunks = [c for c in chunks if c.words]
+    ordered_chunks = sorted(
+        valid_chunks,
+        key=lambda c: (_to_centiseconds(c.start_s), _to_centiseconds(c.end_s), c.chunk_index),
+    )
+
     dialogue_lines = []
-    for c in chunks:
+    prev_end_cs = 0
+    for i, c in enumerate(ordered_chunks):
         words = c.words
-        num_words = len(words)
-        plain_words = [w.word.replace("\r", " ").replace("\n", " ").replace(r"\N", " ").strip() for w in words]
+        plain_words = [
+            w.word.replace("\r", " ").replace("\n", " ").replace(r"\N", " ").strip()
+            for w in words
+        ]
         split_idx = _find_two_line_split(plain_words, font_size=72, max_line_px=895.0)
 
-        for k, curr_w in enumerate(words):
-            # Display window for word k highlight
-            start_t = curr_w.start_s
-            if k < num_words - 1:
-                end_t = max(start_t + 0.05, words[k + 1].start_s)
-            else:
-                end_t = max(start_t + 0.05, c.end_s)
+        c_start_cs = max(prev_end_cs, _to_centiseconds(c.start_s))
+        c_end_cs = _to_centiseconds(c.end_s)
+        if i < len(ordered_chunks) - 1:
+            next_start_cs = _to_centiseconds(ordered_chunks[i + 1].start_s)
+            if c_end_cs > next_start_cs:
+                c_end_cs = next_start_cs
 
+        windows = _allocate_ass_word_windows_cs(words, c_start_cs, c_end_cs)
+        if not windows:
+            continue
+
+        for k, start_cs, end_cs in windows:
             # Build line with current word highlighted (Yellow: &H00FFFF&, White: &HFFFFFF&)
             parts = []
             for j, word_text in enumerate(plain_words):
@@ -475,11 +645,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             else:
                 line_text = " ".join(parts)
 
-            start_str = format_ass_timestamp(start_t)
-            end_str = format_ass_timestamp(end_t)
+            start_str = _format_ass_cs(start_cs)
+            end_str = _format_ass_cs(end_cs)
             dialogue_lines.append(
                 f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{line_text}"
             )
+
+        prev_end_cs = windows[-1][2]
 
     return header + "\n".join(dialogue_lines) + "\n"
 

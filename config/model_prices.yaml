@@ -1,24 +1,53 @@
-# Model pricing per 1,000,000 tokens (USD)
-default:
-  input_per_m: 0.15
-  output_per_m: 0.60
+# Model pricing per 1,000,000 tokens (USD; output includes thinking tokens).
+# No default fallback: unknown models return None ("cost unknown").
 
-# Google Gemini
+# Google Gemini — Standard Paid Tier (official Google AI Studio docs, fetched 2026-12-24)
+gemini-3-flash-preview:
+  input_per_m: 0.50
+  output_per_m: 3.00
+
+# Deprecated by Google, routes to gemini-3.6-flash; $0.75/$3.75 through 2026-12-31, $1.50/$7.50 starting 2027-01-01
+gemini-3.5-flash:
+  input_per_m: 0.75
+  output_per_m: 3.75
+
+# $0.75/$3.75 through 2026-12-31; $1.50/$7.50 starting 2027-01-01
+gemini-3.6-flash:
+  input_per_m: 0.75
+  output_per_m: 3.75
+
+# $0.75/$3.75 through 2026-12-31; $1.50/$7.50 starting 2027-01-01
+gemini-3.8-flash:
+  input_per_m: 0.75
+  output_per_m: 3.75
+
+gemini-3.5-flash-lite:
+  input_per_m: 0.30
+  output_per_m: 2.50
+
 gemini-2.5-flash:
-  input_per_m: 0.15
-  output_per_m: 0.60
+  input_per_m: 0.30
+  output_per_m: 2.50
 
 gemini-2.5-flash-lite:
-  input_per_m: 0.075
-  output_per_m: 0.30
+  input_per_m: 0.10
+  output_per_m: 0.40
 
-gemini-1.5-flash:
-  input_per_m: 0.075
-  output_per_m: 0.30
+gemini-4-hydrogen:
+  input_per_m: 1.50
+  output_per_m: 7.50
 
-gemini-3.5-flash:
-  input_per_m: 0.15
-  output_per_m: 0.60
+gemini-helium:
+  input_per_m: 1.50
+  output_per_m: 7.50
+
+gemini-4-neon:
+  input_per_m: 3.00
+  output_per_m: 15.00
+
+gemini-4-carbon:
+  input_per_m: 4.00
+  output_per_m: 20.00
 
 # OpenAI
 gpt-4o:

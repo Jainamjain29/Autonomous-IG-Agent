@@ -12,7 +12,8 @@ from core.contracts import AgentTask, RunSpec
 from core.runfolder import create_run
 from core.testing import make_tiny_mp4
 from agents.sync_merge.agent import SyncMergeAgent
-from agents.sync_merge.subtitles import FakeTranscriber, TimedWord
+from agents.sync_merge.merger import VideoMerger
+from agents.sync_merge.subtitles import FakeTranscriber, TimedWord, TranscriberProvider
 from agents.sync_merge.tts import FakeTTSProvider
 
 
@@ -249,6 +250,145 @@ class TestSyncMergeAgentIntegration(unittest.TestCase):
         res = agent.run(task)
         self.assertEqual(res.status, "failed")
         self.assertIn("Clip file not found", res.error)
+
+    def test_multiscene_count_assignment_prevents_bleed_and_overlap(self):
+        """Boundary words +/-0.08s across scene edges stay in their own scene with zero overlap."""
+        spec = RunSpec(mode="generate", topic="Boundary Test")
+        run_id, run_dir, task = self._setup_run(spec)
+
+        scene_narrations = [
+            "One two three four five six.",
+            "Seven eight nine ten eleven twelve.",
+            "Thirteen fourteen fifteen sixteen.",
+        ]
+        content_dir = run_dir / "content"
+        content_dir.mkdir(parents=True, exist_ok=True)
+        with open(content_dir / "plan.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "scenes": [
+                        {"id": i + 1, "narration": text}
+                        for i, text in enumerate(scene_narrations)
+                    ]
+                },
+                f,
+            )
+
+        video_dir = run_dir / "video_gen"
+        video_dir.mkdir(parents=True, exist_ok=True)
+        clips = []
+        for i in range(3):
+            cp = video_dir / f"scene_{i + 1}.mp4"
+            make_tiny_mp4(cp, w=108, h=192, seconds=0.5)
+            clips.append({"scene_id": i + 1, "path": f"video_gen/scene_{i + 1}.mp4"})
+        with open(video_dir / "clips.json", "w", encoding="utf-8") as f:
+            json.dump({"clips": clips}, f)
+
+        merger = VideoMerger()
+
+        class BoundaryBleedTranscriber(TranscriberProvider):
+            def transcribe_words(self, audio_path, prompt_text=None):
+                agent_dir = Path(audio_path).parent
+                s1_dur = merger.probe_duration(agent_dir / "scene_1_tts.mp3")
+                s2_dur = merger.probe_duration(agent_dir / "scene_2_tts.mp3")
+                s1_end = round(s1_dur + 0.20, 3)
+                s2_end = round(s1_end + s2_dur + 0.20, 3)
+                return [
+                    # Scene 1: last word "six." sits +0.08s past s1_end (into Scene 2's window)
+                    TimedWord("One", 0.10, 0.30),
+                    TimedWord("two", 0.30, 0.50),
+                    TimedWord("three", 0.50, 0.70),
+                    TimedWord("four", 0.70, 0.90),
+                    TimedWord("five", s1_end - 0.30, s1_end - 0.10),
+                    TimedWord("six.", s1_end + 0.08, s1_end + 0.08),
+                    # Scene 2: "Seven" collides with "six." at s1_end+0.08;
+                    # "eleven"/"twelve." are before s2_end, and Scene 3's "Thirteen" starts -0.08s before s2_end
+                    TimedWord("Seven", s1_end + 0.08, s1_end + 0.08),
+                    TimedWord("eight", s1_end + 0.08, s1_end + 0.25),
+                    TimedWord("nine", s1_end + 0.30, s1_end + 0.50),
+                    TimedWord("ten", s1_end + 0.50, s1_end + 0.70),
+                    TimedWord("eleven", s1_end + 0.70, s1_end + 0.90),
+                    TimedWord("twelve.", s2_end - 0.25, s2_end - 0.10),
+                    # Scene 3: "Thirteen" and "fourteen" sit -0.08s before s2_end (into Scene 2's window)
+                    TimedWord("Thirteen", s2_end - 0.08, s2_end - 0.05),
+                    TimedWord("fourteen", s2_end - 0.05, s2_end + 0.15),
+                    TimedWord("fifteen", s2_end + 0.20, s2_end + 0.45),
+                    TimedWord("sixteen.", s2_end + 0.45, s2_end + 0.70),
+                ]
+
+        agent = SyncMergeAgent(
+            tts_provider=FakeTTSProvider(words_per_second=2.5),
+            transcriber_provider=BoundaryBleedTranscriber(),
+            video_merger=merger,
+        )
+        res = agent.run(task)
+        self.assertEqual(res.status, "ok", msg=f"Agent failed with error: {res.error}")
+
+        sync_dir = run_dir / "sync_merge"
+        srt_text = (sync_dir / "subtitles.srt").read_text(encoding="utf-8")
+        ass_text = (sync_dir / "subtitles.ass").read_text(encoding="utf-8")
+
+        # Parse SRT cues
+        srt_pat = re.compile(r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})")
+        cues = []
+        for block in srt_text.strip().split("\n\n"):
+            lines = [l.strip() for l in block.splitlines() if l.strip()]
+            self.assertGreaterEqual(len(lines), 3)
+            m = srt_pat.match(lines[1])
+            self.assertIsNotNone(m)
+            sh, sm, ss, sms, eh, em, es, ems = m.groups()
+            s_ms = (int(sh) * 3600 + int(sm) * 60 + int(ss)) * 1000 + int(sms)
+            e_ms = (int(eh) * 3600 + int(em) * 60 + int(es)) * 1000 + int(ems)
+            cues.append((s_ms, e_ms, " ".join(lines[2:])))
+
+        # Verify SRT non-overlap and positive durations
+        for idx, (s_ms, e_ms, _) in enumerate(cues):
+            self.assertLess(s_ms, e_ms)
+            if idx > 0:
+                self.assertLessEqual(cues[idx - 1][1], s_ms)
+
+        # Every script word appears exactly once across all SRT cues in exact order
+        emitted_words = []
+        scene_word_sets = [set(n.split()) for n in scene_narrations]
+        for _, _, cue_text in cues:
+            cue_words = cue_text.split()
+            emitted_words.extend(cue_words)
+            # Zero cues ever contain words from two scenes
+            matching_scenes = [
+                idx for idx, sset in enumerate(scene_word_sets)
+                if any(w in sset for w in cue_words)
+            ]
+            self.assertEqual(
+                len(matching_scenes),
+                1,
+                f"Cue '{cue_text}' bled across scenes {matching_scenes}",
+            )
+
+        expected_words = " ".join(scene_narrations).split()
+        self.assertEqual(emitted_words, expected_words)
+
+        # Verify ASS Dialogue lines have strict positive duration and zero overlap
+        ass_pat = re.compile(r"^Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})\.(\d{2}),(\d+):(\d{2}):(\d{2})\.(\d{2}),")
+        dialogues = []
+        for line in ass_text.splitlines():
+            if not line.startswith("Dialogue:"):
+                continue
+            m = ass_pat.match(line)
+            self.assertIsNotNone(m, f"Bad ASS Dialogue line: {line}")
+            sh, sm, ss, scs, eh, em, es, ecs = m.groups()
+            s_cs = (int(sh) * 3600 + int(sm) * 60 + int(ss)) * 100 + int(scs)
+            e_cs = (int(eh) * 3600 + int(em) * 60 + int(es)) * 100 + int(ecs)
+            dialogues.append((s_cs, e_cs))
+
+        self.assertGreater(len(dialogues), 0)
+        for idx, (s_cs, e_cs) in enumerate(dialogues):
+            self.assertLess(s_cs, e_cs, f"Zero/negative ASS duration at line {idx}: {s_cs}->{e_cs}")
+            if idx > 0:
+                self.assertLessEqual(
+                    dialogues[idx - 1][1],
+                    s_cs,
+                    f"ASS overlap at line {idx}: prev_end={dialogues[idx - 1][1]} > start={s_cs}",
+                )
 
 
 if __name__ == "__main__":

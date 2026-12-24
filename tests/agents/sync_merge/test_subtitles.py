@@ -1,4 +1,5 @@
 """Unit tests for subtitles, word clamping, chunking, and SRT/ASS generation."""
+import re
 import unittest
 
 from agents.sync_merge.subtitles import (
@@ -14,6 +15,7 @@ from agents.sync_merge.subtitles import (
     generate_ass_content,
     generate_srt_content,
     hold_chunk_gaps,
+    tokenize_script,
 )
 
 
@@ -213,6 +215,175 @@ class TestSubtitles(unittest.TestCase):
     def test_whisper_transcriber_lazy_load(self):
         wt = WhisperTranscriber()
         self.assertIsNone(wt._model)
+
+    @staticmethod
+    def _parse_ass_dialogues_cs(ass_content: str):
+        dialogues = []
+        pattern = re.compile(r"^Dialogue:\s*\d+,(\d+):(\d{2}):(\d{2})\.(\d{2}),(\d+):(\d{2}):(\d{2})\.(\d{2}),[^,]*,[^,]*,\d+,\d+,\d+,[^,]*,(.*)$")
+        for line in ass_content.splitlines():
+            if not line.startswith("Dialogue:"):
+                continue
+            m = pattern.match(line)
+            assert m is not None, f"Failed to parse ASS line: {line}"
+            sh, sm, ss, scs, eh, em, es, ecs, text = m.groups()
+            start_cs = (int(sh) * 3600 + int(sm) * 60 + int(ss)) * 100 + int(scs)
+            end_cs = (int(eh) * 3600 + int(em) * 60 + int(es)) * 100 + int(ecs)
+            dialogues.append((start_cs, end_cs, text))
+        return dialogues
+
+    @staticmethod
+    def _parse_srt_cues_ms(srt_content: str):
+        cues = []
+        pattern = re.compile(r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})")
+        for block in srt_content.strip().split("\n\n"):
+            lines = [l.strip() for l in block.splitlines() if l.strip()]
+            if len(lines) < 3:
+                continue
+            m = pattern.match(lines[1])
+            assert m is not None, f"Failed to parse SRT timing: {lines[1]}"
+            sh, sm, ss, sms, eh, em, es, ems = m.groups()
+            start_ms = (int(sh) * 3600 + int(sm) * 60 + int(ss)) * 1000 + int(sms)
+            end_ms = (int(eh) * 3600 + int(em) * 60 + int(es)) * 1000 + int(ems)
+            cues.append((start_ms, end_ms, " ".join(lines[2:])))
+        return cues
+
+    def test_ass_zero_overlap_for_identical_and_tight_timestamps(self):
+        # Reproduces the exact 5.36 overlap scenario plus trailing zero-duration words
+        # and an ultra-cramped chunk (< 1 cs per word) plus a 0-cs collapsed chunk.
+        chunks = [
+            SubtitleChunk(
+                chunk_index=1,
+                scene_id=1,
+                words=[
+                    TimedWord("just", 5.36, 5.36),
+                    TimedWord("do", 5.36, 5.36),
+                    TimedWord("the", 5.36, 5.36),
+                    TimedWord("thing", 5.37, 5.60),
+                ],
+                start_s=5.36,
+                end_s=5.60,
+                text="just do the thing",
+            ),
+            # Trailing zero-duration words at chunk end
+            SubtitleChunk(
+                chunk_index=2,
+                scene_id=1,
+                words=[
+                    TimedWord("and", 5.60, 5.80),
+                    TimedWord("stop", 5.90, 5.90),
+                    TimedWord("now", 5.90, 5.90),
+                ],
+                start_s=5.60,
+                end_s=5.90,
+                text="and stop now",
+            ),
+            # Cramped chunk: 3 words inside 2 centiseconds
+            SubtitleChunk(
+                chunk_index=3,
+                scene_id=2,
+                words=[
+                    TimedWord("alpha", 5.90, 5.90),
+                    TimedWord("beta", 5.90, 5.90),
+                    TimedWord("gamma", 5.90, 5.92),
+                ],
+                start_s=5.90,
+                end_s=5.92,
+                text="alpha beta gamma",
+            ),
+            # Completely collapsed 0-duration chunk
+            SubtitleChunk(
+                chunk_index=4,
+                scene_id=2,
+                words=[
+                    TimedWord("ghost", 5.92, 5.92),
+                    TimedWord("word", 5.92, 5.92),
+                ],
+                start_s=5.92,
+                end_s=5.92,
+                text="ghost word",
+            ),
+            # Normal chunk after collapsed chunk
+            SubtitleChunk(
+                chunk_index=5,
+                scene_id=3,
+                words=[
+                    TimedWord("clean", 6.00, 6.20),
+                    TimedWord("finish", 6.20, 6.50),
+                ],
+                start_s=6.00,
+                end_s=6.50,
+                text="clean finish",
+            ),
+        ]
+
+        ass = generate_ass_content(chunks)
+        dialogues = self._parse_ass_dialogues_cs(ass)
+        self.assertGreater(len(dialogues), 0)
+
+        # Every Dialogue must have positive duration and never overlap the previous one
+        for idx, (start_cs, end_cs, _text) in enumerate(dialogues):
+            self.assertLess(start_cs, end_cs, f"Non-positive ASS line at index {idx}: {start_cs}->{end_cs}")
+            if idx > 0:
+                prev_end_cs = dialogues[idx - 1][1]
+                self.assertLessEqual(
+                    prev_end_cs,
+                    start_cs,
+                    f"ASS overlap between line {idx - 1} (end={prev_end_cs}) and line {idx} (start={start_cs})",
+                )
+
+        # Chunk 1 has 24 cs for 4 words -> all 4 words get highlights without overlap
+        chunk1_lines = [d for d in dialogues if "just" in d[2] and "thing" in d[2]]
+        self.assertEqual(len(chunk1_lines), 4)
+        self.assertEqual(chunk1_lines[0][0], 536)
+        self.assertEqual(chunk1_lines[-1][1], 560)
+
+        # Chunk 3 has only 2 cs for 3 words -> emits 2 non-overlapping 1-cs lines
+        chunk3_lines = [d for d in dialogues if "alpha" in d[2] and "gamma" in d[2]]
+        self.assertEqual(len(chunk3_lines), 2)
+        self.assertEqual(chunk3_lines[0][:2], (590, 591))
+        self.assertEqual(chunk3_lines[1][:2], (591, 592))
+
+        # Verify SRT output also has zero overlap and omits the 0-duration chunk
+        srt = generate_srt_content(chunks)
+        cues = self._parse_srt_cues_ms(srt)
+        self.assertEqual(len(cues), 4)
+        for idx, (start_ms, end_ms, _text) in enumerate(cues):
+            self.assertLess(start_ms, end_ms)
+            if idx > 0:
+                self.assertLessEqual(cues[idx - 1][1], start_ms)
+
+    def test_srt_trims_overlapping_consecutive_cues(self):
+        chunks = [
+            SubtitleChunk(1, 1, [TimedWord("First", 0.0, 1.2)], 0.0, 1.2, "First"),
+            SubtitleChunk(2, 1, [TimedWord("Second", 1.0, 1.5)], 1.0, 1.5, "Second"),
+            SubtitleChunk(3, 1, [TimedWord("Zero", 1.5, 1.5)], 1.5, 1.5, "Zero"),
+            SubtitleChunk(4, 2, [TimedWord("Third", 1.5, 2.0)], 1.5, 2.0, "Third"),
+        ]
+        srt = generate_srt_content(chunks)
+        cues = self._parse_srt_cues_ms(srt)
+        self.assertEqual(len(cues), 3)
+        self.assertEqual(cues[0][:2], (0, 1000))
+        self.assertEqual(cues[1][:2], (1000, 1500))
+        self.assertEqual(cues[2][:2], (1500, 2000))
+
+    def test_timestamp_carry_over_and_monotonic_clamp(self):
+        self.assertEqual(format_ass_timestamp(59.996), "0:01:00.00")
+        self.assertEqual(format_srt_timestamp(59.9996), "00:01:00,000")
+
+        words = [
+            TimedWord("one", 1.0, 1.4),
+            TimedWord("two", 1.2, 1.3),
+            TimedWord("three", 1.5, 2.5),
+        ]
+        clamped = clamp_words_to_scene(words, 1.0, 2.0)
+        self.assertEqual(clamped[0].start_s, 1.0)
+        self.assertEqual(clamped[0].end_s, 1.4)
+        self.assertEqual(clamped[1].start_s, 1.4)
+        self.assertEqual(clamped[1].end_s, 1.4)
+        self.assertEqual(clamped[2].start_s, 1.5)
+        self.assertEqual(clamped[2].end_s, 2.0)
+
+        self.assertEqual(tokenize_script("  Hello\tworld\n\nagain!  "), ["Hello", "world", "again!"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import yaml
 
@@ -15,11 +15,15 @@ from core.llm.db import log_llm_call
 from core.llm.pricing import calculate_cost_usd
 from core.llm.providers import (
     LLMError,
+    LLMRateLimitError,
     RetryableLLMError,
     execute_provider_call,
+    redact_secrets,
 )
 
 _DEFAULT_EXECUTE_PROVIDER_CALL = execute_provider_call
+DEFAULT_RATE_LIMIT_RETRY_S = 2.0
+MAX_RATE_LIMIT_RETRY_S = 60.0
 
 
 @dataclass
@@ -31,7 +35,7 @@ class LLMResponse:
     model: str
     tokens_in: int
     tokens_out: int
-    cost_usd: float
+    cost_usd: Optional[float]
     latency_ms: int
     backup_used: bool = False
 
@@ -150,6 +154,7 @@ def complete(
     run_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
     user_id: str = "local",
+    sleep_fn: Optional[Callable[[float], None]] = None,
     **overrides: Any,
 ) -> LLMResponse:
     """Execute LLM call for a specific agent with retries, backup switching, and usage logging.
@@ -161,6 +166,7 @@ def complete(
         run_id: Optional execution run identifier for usage tracking
         db_path: Optional override for core database path
         user_id: User identifier for multi-tenant settings and audit (default 'local')
+        sleep_fn: Optional sleep callable used for retry backoff (defaults to time.sleep)
         **overrides: Override configuration (provider, model, temperature, timeout_s, backup)
     """
     from core.settings.service import get_effective_config, resolve_api_key
@@ -194,10 +200,18 @@ def complete(
     backup_extras = {k: v for k, v in backup_cfg.items() if k not in _non_llm_keys}
 
     is_mocked_provider = execute_provider_call is not _DEFAULT_EXECUTE_PROVIDER_CALL
+    known_secrets: List[str] = []
+
+    def _remember_secret(val: Any) -> None:
+        if val:
+            s = str(val)
+            if s and s not in known_secrets:
+                known_secrets.append(s)
 
     def _resolve_tier_keys(tier_provider: str, extras: Dict[str, Any]) -> Dict[str, Any]:
         kw = dict(extras)
         if "api_key" in kw:
+            _remember_secret(kw["api_key"])
             return kw
         if "api_key_env" in kw:
             env_var = kw.pop("api_key_env")
@@ -205,19 +219,28 @@ def complete(
             if not val and tier_provider != "fake" and not is_mocked_provider:
                 raise LLMError(f"API key '{env_var}' is missing. Configure it in AI Settings or .env")
             if val:
+                _remember_secret(val)
                 kw["api_key"] = val
         elif tier_provider == "gemini":
             val = resolve_api_key("GEMINI_API_KEY", user_id=user_id, db_path=db_path)
             if not val and not is_mocked_provider:
                 raise LLMError("API key 'GEMINI_API_KEY' is missing. Configure it in AI Settings or .env")
             if val:
+                _remember_secret(val)
                 kw["api_key"] = val
         elif tier_provider == "openai_compat":
             default_env = "ANTHROPIC_API_KEY" if ("anthropic" in str(kw.get("base_url", "")).lower()) else "OPENAI_API_KEY"
             val = resolve_api_key(default_env, user_id=user_id, db_path=db_path)
             if val:
+                _remember_secret(val)
                 kw["api_key"] = val
         return kw
+
+    def _sleep(seconds: float) -> None:
+        if sleep_fn is not None:
+            sleep_fn(seconds)
+        else:
+            time.sleep(seconds)
 
     extra_kwargs = {**cfg_extras, **override_extras}
     start_time = time.perf_counter()
@@ -251,12 +274,14 @@ def complete(
         try:
             tier_kwargs = _resolve_tier_keys(current_provider, extra_kwargs)
         except LLMError as key_err:
+            safe_key_err = LLMError(redact_secrets(str(key_err), known_secrets))
             if last_error is None:
-                last_error = key_err
+                last_error = safe_key_err
             else:
-                last_error = LLMError(f"{last_error}; {key_err}")
+                last_error = LLMError(redact_secrets(f"{last_error}; {safe_key_err}", known_secrets))
             continue
 
+        rate_limit_retried = False
         for attempt in range(max_retries_per_tier + 1):
             try:
                 raw_text, tokens_in, tokens_out = execute_provider_call(
@@ -271,14 +296,31 @@ def complete(
                 )
                 executed = True
                 break
+            except LLMRateLimitError as e:
+                last_error = LLMRateLimitError(
+                    redact_secrets(str(e), known_secrets),
+                    retry_after_s=e.retry_after_s,
+                )
+                if not rate_limit_retried and attempt < max_retries_per_tier:
+                    rate_limit_retried = True
+                    raw_delay = e.retry_after_s
+                    if raw_delay is None:
+                        delay_s = DEFAULT_RATE_LIMIT_RETRY_S
+                    else:
+                        delay_s = min(max(float(raw_delay), 0.0), MAX_RATE_LIMIT_RETRY_S)
+                    _sleep(delay_s)
+                    continue
+                break
             except RetryableLLMError as e:
-                last_error = e
+                last_error = RetryableLLMError(redact_secrets(str(e), known_secrets))
+                if rate_limit_retried:
+                    break
                 if attempt < max_retries_per_tier:
-                    time.sleep(0.2 * (2 ** attempt))
+                    _sleep(0.2 * (2 ** attempt))
                     continue
                 break
             except Exception as e:
-                last_error = e
+                last_error = LLMError(redact_secrets(str(e), known_secrets))
                 break
 
         if executed:
@@ -286,7 +328,10 @@ def complete(
 
     if not executed:
         latency_ms = int((time.perf_counter() - start_time) * 1000)
-        err_msg = str(last_error) if last_error else "LLM execution failed"
+        err_msg = redact_secrets(
+            str(last_error) if last_error else "LLM execution failed",
+            known_secrets,
+        )
         log_llm_call(
             agent=agent,
             provider=current_provider,
@@ -302,7 +347,12 @@ def complete(
             db_path=db_path,
             user_id=user_id,
         )
-        raise LLMError(f"LLM call failed for agent '{agent}' on both primary and backup: {err_msg}") from last_error
+        raise LLMError(
+            redact_secrets(
+                f"LLM call failed for agent '{agent}' on both primary and backup: {err_msg}",
+                known_secrets,
+            )
+        ) from None
 
     # Step 2: Validate JSON schema and handle one repair retry if needed
     if expect_json and json_schema is not None:
@@ -339,6 +389,7 @@ def complete(
             except Exception as final_err:
                 latency_ms = int((time.perf_counter() - start_time) * 1000)
                 cost_usd = calculate_cost_usd(current_model, tokens_in, tokens_out)
+                safe_final_err = redact_secrets(str(final_err), known_secrets)
                 log_llm_call(
                     agent=agent,
                     provider=current_provider,
@@ -350,11 +401,16 @@ def complete(
                     success=False,
                     backup_used=backup_used,
                     run_id=run_id,
-                    error=f"JSON validation failed after repair: {final_err}",
+                    error=f"JSON validation failed after repair: {safe_final_err}",
                     db_path=db_path,
                     user_id=user_id,
                 )
-                raise LLMError(f"JSON validation failed after repair retry: {final_err}") from final_err
+                raise LLMError(
+                    redact_secrets(
+                        f"JSON validation failed after repair retry: {safe_final_err}",
+                        known_secrets,
+                    )
+                ) from None
 
     # Step 3: Record successful usage log
     latency_ms = int((time.perf_counter() - start_time) * 1000)

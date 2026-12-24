@@ -775,6 +775,66 @@ class TestVideoGenAgent(unittest.TestCase):
             self.assertEqual(ev["data"]["llm_time_s"], 0.123)
             self.assertEqual(ev["data"]["render_time_s"], 0.456)
 
+    def test_clips_json_records_model_and_layout_metadata(self):
+        """clips.json and video_gen_clip_created record model, layout_violations, and layout_check when provided."""
+        import threading
+
+        scenes = [
+            {"id": "m1", "visual_prompt": "One", "narration": "First scene text", "duration_hint_s": 3.0},
+        ]
+        layout_payload = {
+            "violations_before": ["t=10%: font-size 40.0px < 64px", "t=50%: > 4 words"],
+            "violations_after": ["t=50%: > 4 words"],
+            "repair_attempts": 2,
+            "attempt_counts": [2, 1, 2],
+            "kept_attempt": 1,
+        }
+
+        class MetadataFakeAICode(VideoProvider):
+            def __init__(self):
+                super().__init__(name="ai_code")
+                self.last_scene_timings = {}
+                self.last_scene_models = {}
+                self.last_scene_layout = {}
+                self._timings_lock = threading.Lock()
+
+            def prepare(self, run_ctx, character):
+                pass
+
+            def generate(self, scene, character, out_path, target=None):
+                make_tiny_mp4(out_path, w=1080, h=1920, seconds=2.0)
+                with self._timings_lock:
+                    self.last_scene_timings[scene["id"]] = {"llm_time_s": 1.25, "render_time_s": 2.5}
+                    self.last_scene_models[scene["id"]] = "claude-sonnet-4-test"
+                    self.last_scene_layout[scene["id"]] = layout_payload
+                return ClipInfo(scene["id"], str(out_path), 2.0, 1080, 1920, "ai_code")
+
+        engine = MetadataFakeAICode()
+        task = self._setup_run(scenes=scenes, provider=None, video_engine="ai_code")
+        with mock.patch("agents.video_gen.agent._load_video_settings", return_value={}), \
+             mock.patch("agents.video_gen.agent.get_provider", return_value=engine), \
+             mock.patch("agents.video_gen.agent.probe_video", return_value=(2.0, 1080, 1920)):
+            res = VideoGenAgent().run(task)
+
+        self.assertEqual(res.status, "ok", msg=res.error)
+        clips_data = json.loads(Path(res.outputs["clips"]).read_text(encoding="utf-8"))
+        clip = clips_data["clips"][0]
+        self.assertEqual(clip["model"], "claude-sonnet-4-test")
+        self.assertEqual(clip["layout_violations"], ["t=50%: > 4 words"])
+        self.assertEqual(clip["layout_check"], layout_payload)
+
+        events_path = Path(task.run_dir) / "events.jsonl"
+        created_events = [
+            json.loads(line)
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line).get("event") == "video_gen_clip_created"
+        ]
+        self.assertEqual(len(created_events), 1)
+        ev_data = created_events[0]["data"]
+        self.assertEqual(ev_data["model"], "claude-sonnet-4-test")
+        self.assertEqual(ev_data["layout_violations"], ["t=50%: > 4 words"])
+        self.assertEqual(ev_data["layout_check"], layout_payload)
+
 
 if __name__ == "__main__":
     unittest.main()
