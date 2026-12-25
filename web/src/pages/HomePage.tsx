@@ -183,6 +183,24 @@ export function HomePage() {
           ))}
         </div>
       )}
+      {!loading && !error && (
+        <section className="card stack" aria-label="First-use checklist">
+          <h2>Getting started</h2>
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }} className="stack">
+            <li><Link to="/settings">1. Add an AI key</Link></li>
+            <li><Link to="/create">2. Create a Reel</Link></li>
+            <li>3. Review &amp; approve your Reel</li>
+            <li><Link to="/accounts">4. Connect Instagram or YouTube</Link></li>
+            <li>5. Publish from an approved Reel</li>
+          </ul>
+        </section>
+      )}
+
+      <footer className="btn-row" style={{ flexWrap: 'wrap', gap: '1rem', fontSize: '0.875rem' }}>
+        <Link to="/privacy">Privacy Policy</Link>
+        <Link to="/terms">Terms</Link>
+        <Link to="/data-deletion">Data Deletion</Link>
+      </footer>
     </div>
   );
 }

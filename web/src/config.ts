@@ -10,3 +10,6 @@ export const SUPABASE_PUBLISHABLE_KEY =
 // Keep false until Google OAuth is configured in Supabase + Google Cloud.
 export const GOOGLE_LOGIN_ENABLED = false;
 export const AUTH_CALLBACK_PATH = '/auth/callback';
+
+// Owner contact email shown on draft Privacy Policy, Terms, and Data Deletion pages.
+export const CONTACT_EMAIL = 'support@example.com';

@@ -665,6 +665,7 @@ describe('Auth forms', () => {
     await user.type(await screen.findByLabelText('Display name'), 'Jainam');
     await user.type(screen.getByLabelText('Email'), 'jainam@example.com');
     await user.type(screen.getByLabelText('Password'), 'StrongPass123');
+    await user.click(document.getElementById('signup-consent')!);
     await user.click(screen.getByRole('button', { name: 'Sign up' }));
 
     expect(await screen.findByRole('status')).toHaveTextContent(/confirm your email/i);

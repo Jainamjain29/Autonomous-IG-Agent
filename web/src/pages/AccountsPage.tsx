@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { AccountDataCard } from '../components/AccountDataCard';
 import { IconInstagram, IconYouTube } from '../components/Icons';
 import { ErrorBanner, LoadingState } from '../components/StateBlocks';
 import {
@@ -218,6 +219,8 @@ export function AccountsPage() {
           })}
         </div>
       )}
+
+      <AccountDataCard />
     </div>
   );
 }

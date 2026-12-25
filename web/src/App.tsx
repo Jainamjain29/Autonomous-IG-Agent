@@ -34,6 +34,18 @@ const AccountsPage = lazy(() =>
 const InsightsPage = lazy(() =>
   import('./pages/InsightsPage').then((m) => ({ default: m.InsightsPage })),
 );
+const AdminPage = lazy(() =>
+  import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })),
+);
+const PrivacyPolicyPage = lazy(() =>
+  import('./pages/LegalPages').then((m) => ({ default: m.PrivacyPolicyPage })),
+);
+const TermsPage = lazy(() =>
+  import('./pages/LegalPages').then((m) => ({ default: m.TermsPage })),
+);
+const DataDeletionPage = lazy(() =>
+  import('./pages/LegalPages').then((m) => ({ default: m.DataDeletionPage })),
+);
 
 function RouteFallback() {
   return (
@@ -52,6 +64,9 @@ export function AppRoutes() {
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/auth/callback" element={<AuthCallbackPage />} />
+        <Route path="/privacy" element={<PrivacyPolicyPage />} />
+        <Route path="/terms" element={<TermsPage />} />
+        <Route path="/data-deletion" element={<DataDeletionPage />} />
 
         <Route
           path="/"
@@ -119,6 +134,26 @@ export function AppRoutes() {
             <ProtectedRoute>
               <AppShell>
                 <InsightsPage />
+              </AppShell>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin"
+          element={
+            <ProtectedRoute>
+              <AppShell>
+                <AdminPage mode="admin" />
+              </AppShell>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/setup"
+          element={
+            <ProtectedRoute>
+              <AppShell>
+                <AdminPage mode="setup" />
               </AppShell>
             </ProtectedRoute>
           }

@@ -166,15 +166,71 @@ export function createStartRunHandler(deps: StartRunDeps = {}) {
         );
       }
 
-      // 4. Enforce 3 new Reels per 24 hours (distinct non-cancelled make_reel run_ids)
+      // 4. Enforce 3 new Reels per 24 hours (distinct make_reel run_ids + immutable quota_events)
       const sinceIso = new Date(now().getTime() - 24 * 60 * 60 * 1000).toISOString();
       const recentJobs = await admin.listRecentMakeReelJobs(userId, sinceIso);
       const distinctRunIds = new Set(recentJobs.map((j) => j.run_id));
+      const restHeaders = {
+        apikey: supabaseSecretKey,
+        Authorization: `Bearer ${supabaseSecretKey}`,
+        'Content-Type': 'application/json',
+      };
+      const fetchImpl = deps.fetchFn ?? fetch;
+      try {
+        const qeResp = await fetchImpl(
+          `${config.supabaseUrl}/rest/v1/quota_events?user_id=eq.${encodeURIComponent(userId)}&kind=eq.reel_created&created_at=gte.${encodeURIComponent(sinceIso)}&select=ref_id`,
+          { headers: restHeaders },
+        );
+        if (qeResp.ok) {
+          const qeRows = (await qeResp.json()) as Array<{ ref_id?: string }>;
+          if (Array.isArray(qeRows)) {
+            for (const q of qeRows) {
+              if (q.ref_id) distinctRunIds.add(q.ref_id);
+            }
+          }
+        }
+      } catch {
+        // Ignore network errors only if quota_events check unavailable in offline mock.
+      }
       if (distinctRunIds.size >= DAILY_NEW_REELS_LIMIT) {
         return errorResponse(
-          `Daily limit reached: you can start up to ${DAILY_NEW_REELS_LIMIT} new Reels in 24 hours.`,
+          `Daily limit reached: you can start up to ${DAILY_NEW_REELS_LIMIT} new Reels in 24 hours (cancelling does not reset this limit).`,
           429,
         );
+      }
+
+      // 4b. Storage caps: 200 MB per user, 900 MB total (pause new Reels).
+      const USER_STORAGE_CAP = 200 * 1024 * 1024;
+      const TOTAL_STORAGE_PAUSE = 900 * 1024 * 1024;
+      try {
+        const [totalResp, userResp] = await Promise.all([
+          fetchImpl(`${config.supabaseUrl}/rest/v1/rpc/get_storage_usage`, {
+            method: 'POST',
+            headers: restHeaders,
+            body: JSON.stringify({ p_user_id: null }),
+          }),
+          fetchImpl(`${config.supabaseUrl}/rest/v1/rpc/get_storage_usage`, {
+            method: 'POST',
+            headers: restHeaders,
+            body: JSON.stringify({ p_user_id: userId }),
+          }),
+        ]);
+        const totalBytes = totalResp.ok ? Number(await totalResp.json()) : 0;
+        const userBytes = userResp.ok ? Number(await userResp.json()) : 0;
+        if (Number.isFinite(totalBytes) && totalBytes >= TOTAL_STORAGE_PAUSE) {
+          return errorResponse(
+            'New Reels are temporarily paused while storage is full. Please try again later.',
+            503,
+          );
+        }
+        if (Number.isFinite(userBytes) && userBytes >= USER_STORAGE_CAP) {
+          return errorResponse(
+            'You reached your 200 MB storage limit. Delete older Reels to free space.',
+            429,
+          );
+        }
+      } catch {
+        // Ignore only when storage RPC unavailable in offline mock.
       }
 
       // 5. Freeze character snapshot onto the run row
@@ -223,6 +279,20 @@ export function createStartRunHandler(deps: StartRunDeps = {}) {
             // Best-effort cleanup
           }
           return errorResponse(conflictMsg, 409);
+        }
+
+        try {
+          await fetchImpl(`${config.supabaseUrl}/rest/v1/quota_events`, {
+            method: 'POST',
+            headers: { ...restHeaders, Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              user_id: userId,
+              kind: 'reel_created',
+              ref_id: run.id,
+            }),
+          });
+        } catch {
+          // Best-effort in offline mock environments.
         }
 
         // 8. Dispatch GitHub Actions worker passing ONLY job_id

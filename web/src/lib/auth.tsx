@@ -16,7 +16,12 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   isRecovery: boolean;
-  signUp: (email: string, password: string, displayName: string) => Promise<{ needsEmailConfirmation: boolean }>;
+  signUp: (
+    email: string,
+    password: string,
+    displayName: string,
+    consents?: { termsAccepted: boolean; ageConfirmed: boolean; regionConfirmed: boolean },
+  ) => Promise<{ needsEmailConfirmation: boolean }>;
   signIn: (email: string, password: string) => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
@@ -65,17 +70,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const signUp = useCallback(async (email: string, password: string, displayName: string) => {
-    const redirectTo = `${window.location.origin}/login`;
-    const { data, error } = await supabase.auth.signUp({
-      email: email.trim(),
-      password,
-      options: {
-        emailRedirectTo: redirectTo,
-        data: { display_name: displayName.trim() },
-      },
-    });
-    if (error) throw error;
+  const signUp = useCallback(
+    async (
+      email: string,
+      password: string,
+      displayName: string,
+      consents?: { termsAccepted: boolean; ageConfirmed: boolean; regionConfirmed: boolean },
+    ) => {
+      const redirectTo = `${window.location.origin}/login`;
+      const { data, error } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: {
+          emailRedirectTo: redirectTo,
+          data: {
+            display_name: displayName.trim(),
+            terms_accepted: Boolean(consents?.termsAccepted),
+            age_confirmed: Boolean(consents?.ageConfirmed),
+            region_confirmed: Boolean(consents?.regionConfirmed),
+          },
+        },
+      });
+      if (error) throw error;
     return { needsEmailConfirmation: !data.session };
   }, []);
 

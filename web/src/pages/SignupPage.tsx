@@ -15,6 +15,7 @@ export function SignupPage() {
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [agreed, setAgreed] = useState(false);
   const [error, setError] = useState(() =>
     readOAuthErrorFromUrl(location.search, location.hash),
   );
@@ -44,9 +45,18 @@ export function SignupPage() {
       return;
     }
 
+    if (!agreed) {
+      setError('Please agree to the Terms and confirm you are 18+ and not in the EEA, UK, or Switzerland.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const { needsEmailConfirmation } = await signUp(email, password, displayName);
+      const { needsEmailConfirmation } = await signUp(email, password, displayName, {
+        termsAccepted: true,
+        ageConfirmed: true,
+        regionConfirmed: true,
+      });
       if (needsEmailConfirmation) {
         setSuccess('Account created. Check your inbox to confirm your email before logging in.');
       } else {
@@ -133,6 +143,20 @@ export function SignupPage() {
             required
           />
         </div>
+
+        <label className="checkbox-row" style={{ alignItems: 'flex-start', gap: '0.5rem' }}>
+          <input
+            id="signup-consent"
+            type="checkbox"
+            checked={agreed}
+            onChange={(e) => setAgreed(e.target.checked)}
+            required
+          />
+          <span className="field-hint">
+            I agree to the <Link to="/terms">Terms</Link> and <Link to="/privacy">Privacy Policy</Link>, confirm I am{' '}
+            <strong>18 or older</strong>, and am <strong>not in the EEA, UK, or Switzerland</strong>.
+          </span>
+        </label>
 
         <button
           id="signup-submit"
