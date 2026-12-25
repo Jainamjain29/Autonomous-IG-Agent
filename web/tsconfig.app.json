@@ -19,5 +19,9 @@
     "types": ["vitest/globals", "@testing-library/jest-dom"]
   },
   "include": ["src"],
-  "exclude": ["src/test/db_rls.test.ts", "src/test/functions.test.ts"]
+  "exclude": [
+    "src/test/db_rls.test.ts",
+    "src/test/functions.test.ts",
+    "src/test/part_b.test.ts"
+  ]
 }

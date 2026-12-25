@@ -17,6 +17,7 @@
   "include": [
     "netlify/functions/**/*.ts",
     "src/test/db_rls.test.ts",
-    "src/test/functions.test.ts"
+    "src/test/functions.test.ts",
+    "src/test/part_b.test.ts"
   ]
 }

@@ -1030,6 +1030,20 @@ def run_worker(
         if not job_owner or job_owner != owner_id:
             raise PermissionError("Job owner does not match run owner.")
 
+        if str(claimed_job.get("type") or "").strip().lower() == "publish":
+            from scripts.publish_job import execute_publish_job
+
+            return execute_publish_job(
+                job_id=job_id,
+                claimed_job=claimed_job,
+                run=run_row,
+                storage=storage,
+                safe_patch_run=_safe_patch_run,
+                safe_update_job=_safe_update_job,
+                log_status=_log_status,
+                out_stream=out_stream,
+            )
+
         # Validate ALL remote paths BEFORE downloading anything.
         raw_work_path = str(run_row.get("work_path") or "").strip()
         work_remote = (

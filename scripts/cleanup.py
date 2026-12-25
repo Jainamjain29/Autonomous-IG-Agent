@@ -190,6 +190,8 @@ def run_cleanup(
             continue
         if not _is_expired(run, "video_expires_at", cutoff):
             continue
+        if str(run.get("status") or "").strip().upper() in ("PUBLISHING", "PUBLISH_UNCERTAIN"):
+            continue
         raw_video_path = run.get("video_path")
         raw_thumb_path = run.get("thumbnail_path")
         video_path = "" if raw_video_path is None else str(raw_video_path)

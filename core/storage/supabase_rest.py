@@ -1076,3 +1076,143 @@ class SupabaseRESTStorage(StorageBackend):
 
         _walk("", 0)
         return total
+
+    # ------------------------------------------------------------------
+    # Publishing, social accounts, signed URLs & insights metrics
+    # ------------------------------------------------------------------
+    def create_signed_url(self, bucket: str, path: str, expires_in: int = 900) -> str:
+        """Create a short-lived signed download URL for a private Storage object."""
+        clean_bucket, clean_path = _validate_storage_target(bucket, path)
+        encoded = quote(clean_path, safe="/")
+        resp = self._request(
+            "POST",
+            f"/storage/v1/object/sign/{clean_bucket}/{encoded}",
+            json_body={"expiresIn": int(expires_in)},
+            expected_statuses=(200,),
+        )
+        data = self._parse_json(resp, "create_signed_url") or {}
+        rel = str(data.get("signedURL") or data.get("signedUrl") or "").strip()
+        if not rel:
+            raise SupabaseRESTError("Storage signed URL response was empty.")
+        if rel.startswith("http://") or rel.startswith("https://"):
+            return rel
+        if not rel.startswith("/storage/v1"):
+            rel = "/storage/v1" + (rel if rel.startswith("/") else f"/{rel}")
+        return f"{self.supabase_url}{rel}"
+
+    def get_social_account_row(self, user_id: str, platform: str) -> Optional[Dict[str, Any]]:
+        """Fetch a user's social_accounts row (including encrypted tokens, service_role)."""
+        resp = self._request(
+            "GET",
+            "/rest/v1/social_accounts",
+            params={
+                "user_id": f"eq.{user_id}",
+                "platform": f"eq.{platform}",
+                "select": "*",
+                "limit": "1",
+            },
+            expected_statuses=(200,),
+        )
+        rows = self._parse_json(resp, "get_social_account_row") or []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def list_connected_social_accounts(self, platform: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List non-disconnected social_accounts rows (service_role only)."""
+        params: Dict[str, str] = {
+            "select": "*",
+            "status": "eq.connected",
+        }
+        if platform:
+            params["platform"] = f"eq.{platform}"
+        resp = self._request(
+            "GET",
+            "/rest/v1/social_accounts",
+            params=params,
+            expected_statuses=(200,),
+        )
+        rows = self._parse_json(resp, "list_connected_social_accounts") or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def update_social_account(self, account_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        """Patch a social_accounts row by id."""
+        body = dict(patch)
+        body.setdefault("updated_at", _now_iso())
+        resp = self._request(
+            "PATCH",
+            "/rest/v1/social_accounts",
+            params={"id": f"eq.{account_id}"},
+            json_body=body,
+            headers={"Prefer": "return=representation"},
+            expected_statuses=(200,),
+        )
+        rows = self._parse_json(resp, "update_social_account") or []
+        return rows[0] if isinstance(rows, list) and rows else {}
+
+    def list_publications_for_run(self, run_id: str) -> List[Dict[str, Any]]:
+        """Return all publications rows for a run."""
+        resp = self._request(
+            "GET",
+            "/rest/v1/publications",
+            params={"run_id": f"eq.{run_id}", "select": "*"},
+            expected_statuses=(200,),
+        )
+        rows = self._parse_json(resp, "list_publications_for_run") or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def list_published_publications(self, user_id: str, platform: str) -> List[Dict[str, Any]]:
+        """Return published publications rows for a user and platform."""
+        resp = self._request(
+            "GET",
+            "/rest/v1/publications",
+            params={
+                "user_id": f"eq.{user_id}",
+                "platform": f"eq.{platform}",
+                "status": "eq.published",
+                "select": "*",
+            },
+            expected_statuses=(200,),
+        )
+        rows = self._parse_json(resp, "list_published_publications") or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def upsert_publication(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Upsert a publication row keyed by (run_id, platform)."""
+        body = dict(payload)
+        body.setdefault("updated_at", _now_iso())
+        resp = self._request(
+            "POST",
+            "/rest/v1/publications",
+            params={"on_conflict": "run_id,platform"},
+            json_body=body,
+            headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            expected_statuses=(200, 201),
+        )
+        rows = self._parse_json(resp, "upsert_publication") or []
+        return rows[0] if isinstance(rows, list) and rows else {}
+
+    def upsert_post_metrics(self, rows: Sequence[Dict[str, Any]]) -> None:
+        """Upsert post_metrics rows keyed by (user_id, platform, external_post_id)."""
+        if not rows:
+            return
+        self._request(
+            "POST",
+            "/rest/v1/post_metrics",
+            params={"on_conflict": "user_id,platform,external_post_id"},
+            json_body=list(rows),
+            headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+            expected_statuses=(200, 201, 204),
+        )
+
+    def upsert_account_metrics(self, rows: Sequence[Dict[str, Any]]) -> None:
+        """Upsert account_metrics_daily rows keyed by (user_id, platform, metric_date)."""
+        if not rows:
+            return
+        self._request(
+            "POST",
+            "/rest/v1/account_metrics_daily",
+            params={"on_conflict": "user_id,platform,metric_date"},
+            json_body=list(rows),
+            headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+            expected_statuses=(200, 201, 204),
+        )
+

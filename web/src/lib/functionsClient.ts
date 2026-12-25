@@ -197,3 +197,104 @@ export async function triggerStaleCheck(): Promise<{ interrupted_count: number }
     method: 'POST',
   });
 }
+
+export interface SocialAccountRow {
+  id: string;
+  platform: 'instagram' | 'youtube';
+  external_id: string;
+  username: string;
+  token_expires_at: string | null;
+  token_refreshed_at: string | null;
+  status: 'connected' | 'reconnect_needed' | 'disconnected';
+  privacy_default: 'private' | 'unlisted' | 'public';
+  last_error: string;
+}
+
+export async function listSocialAccounts(): Promise<{
+  accounts: SocialAccountRow[];
+  configured: { instagram: boolean; youtube: boolean };
+  callbacks: { instagram: string; youtube: string };
+}> {
+  return callFunction('social-accounts', { method: 'GET' });
+}
+
+export async function connectSocialAccount(
+  platform: 'instagram' | 'youtube',
+  redirectPath = '/accounts',
+): Promise<{ configured: boolean; authorize_url?: string; message?: string }> {
+  return callFunction('social-accounts', {
+    method: 'POST',
+    body: { action: 'connect', platform, redirect_path: redirectPath },
+  });
+}
+
+export async function updateYouTubePrivacy(
+  privacy: 'private' | 'unlisted' | 'public',
+): Promise<{ updated: boolean }> {
+  return callFunction('social-accounts', {
+    method: 'POST',
+    body: { action: 'update_privacy', platform: 'youtube', privacy_default: privacy },
+  });
+}
+
+export async function disconnectSocialAccount(
+  platform: 'instagram' | 'youtube',
+): Promise<{ disconnected: boolean }> {
+  return callFunction('social-accounts', {
+    method: 'DELETE',
+    body: { platform },
+  });
+}
+
+export async function publishRun(input: {
+  run_id: string;
+  platforms: Array<'instagram' | 'youtube'>;
+  youtube_privacy?: 'private' | 'unlisted' | 'public';
+}): Promise<{ status: string; job_id: string; platforms: string[] }> {
+  return callFunction('publish-run', { method: 'POST', body: input });
+}
+
+export async function resolveUnknownPublication(input: {
+  run_id: string;
+  platform: 'instagram' | 'youtube';
+  resolution: 'posted' | 'retry';
+  permalink?: string;
+}): Promise<{ resolved: boolean; status: string }> {
+  return callFunction('publish-run', {
+    method: 'POST',
+    body: { action: 'resolve_unknown', ...input },
+  });
+}
+
+export async function getInsightsSuggestions(): Promise<{
+  summary: string;
+  suggestions: Array<{ title: string; reason: string; idea_topic: string }>;
+  model_used: string;
+  created_at: string;
+}> {
+  return callFunction('insight-suggestions', { method: 'POST' });
+}
+
+export async function exportAccountData(): Promise<Record<string, unknown>> {
+  return callFunction('account-manage', { method: 'GET' });
+}
+
+export async function deleteAccount(confirmation: string): Promise<{ deleted: boolean }> {
+  return callFunction('account-manage', {
+    method: 'DELETE',
+    body: { confirmation },
+  });
+}
+
+export async function getAdminOverview(): Promise<{
+  user_count: number;
+  jobs_by_status: Record<string, number>;
+  recent_failures: Array<{ id: string; type: string; status: string; created_at: string; finished_at: string | null }>;
+  total_storage_bytes: number;
+  top_storage_owners: Array<{ owner_prefix: string; bytes: number }>;
+  missing_secrets: string[];
+  callbacks: { instagram: string; youtube: string };
+}> {
+  return callFunction('admin-stats', { method: 'GET' });
+}
+

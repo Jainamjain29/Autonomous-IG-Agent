@@ -42,6 +42,7 @@ import type {
   StageEntry,
 } from '../lib/types';
 import { IconArrowLeft, IconDownload } from '../components/Icons';
+import { PublishCard } from '../components/PublishCard';
 import { ReelForm } from '../components/ReelForm';
 import {
   EmptyState,
@@ -905,22 +906,13 @@ export function ReelDetailPage() {
             </dl>
           </section>
 
-          {/* Publish card (explicitly not wired until Instagram integration) */}
-          {(isPendingApproval || isApproved) && (
-            <section className="card stack" aria-label="Publish">
-              <h2>Publish</h2>
-              <p className="field-hint">
-                Connect your Instagram account before publishing directly from StreamOvate Studio.
-              </p>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled
-                id="publish-instagram-btn"
-              >
-                Connect Instagram - coming next
-              </button>
-            </section>
+          {/* Publish card */}
+          {(isPendingApproval ||
+            isApproved ||
+            run.status === 'PUBLISHING' ||
+            run.status === 'PUBLISH_UNCERTAIN' ||
+            run.status === 'COMPLETED') && (
+            <PublishCard run={run} onChanged={() => load()} />
           )}
 
           {/* Contextual action buttons */}

@@ -24,6 +24,12 @@ export interface ServerConfig {
   githubRepo: string;
   githubWorkflowFile: string;
   githubRef: string;
+  igAppId: string | undefined;
+  igAppSecret: string | undefined;
+  googleClientId: string | undefined;
+  googleClientSecret: string | undefined;
+  adminUserIds: string[];
+  publicSiteUrl: string | undefined;
 }
 
 function readEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -37,6 +43,12 @@ export function getConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const supabaseUrl = (
     readEnv(env, 'SUPABASE_URL') ?? DEFAULT_SUPABASE_URL
   ).replace(/\/+$/, '');
+  const rawAdmins = readEnv(env, 'ADMIN_USER_IDS') ?? '';
+  const adminUserIds = rawAdmins
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawSiteUrl = readEnv(env, 'URL') ?? readEnv(env, 'SITE_URL');
 
   return {
     supabaseUrl,
@@ -47,6 +59,12 @@ export function getConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     githubWorkflowFile:
       readEnv(env, 'GITHUB_WORKFLOW_FILE') ?? DEFAULT_GITHUB_WORKFLOW_FILE,
     githubRef: readEnv(env, 'GITHUB_REF') ?? DEFAULT_GITHUB_REF,
+    igAppId: readEnv(env, 'IG_APP_ID'),
+    igAppSecret: readEnv(env, 'IG_APP_SECRET'),
+    googleClientId: readEnv(env, 'GOOGLE_CLIENT_ID'),
+    googleClientSecret: readEnv(env, 'GOOGLE_CLIENT_SECRET'),
+    adminUserIds,
+    publicSiteUrl: rawSiteUrl ? rawSiteUrl.replace(/\/+$/, '') : undefined,
   };
 }
 
@@ -80,3 +98,38 @@ export function getWorkerConfigStatus(env: NodeJS.ProcessEnv = process.env): {
     missing,
   };
 }
+
+export function getPlatformOAuthConfigured(env: NodeJS.ProcessEnv = process.env): {
+  instagram: boolean;
+  youtube: boolean;
+} {
+  const cfg = getConfig(env);
+  return {
+    instagram: Boolean(cfg.igAppId && cfg.igAppSecret && cfg.settingsMasterKey),
+    youtube: Boolean(
+      cfg.googleClientId && cfg.googleClientSecret && cfg.settingsMasterKey,
+    ),
+  };
+}
+
+export function getAllMissingSecretNames(env: NodeJS.ProcessEnv = process.env): string[] {
+  const names: string[] = [];
+  const cfg = getConfig(env);
+  if (!cfg.supabaseSecretKey) names.push('SUPABASE_SECRET_KEY');
+  if (!cfg.settingsMasterKey) names.push('SETTINGS_MASTER_KEY');
+  if (!cfg.githubDispatchToken) names.push('GITHUB_DISPATCH_TOKEN');
+  if (!cfg.igAppId) names.push('IG_APP_ID');
+  if (!cfg.igAppSecret) names.push('IG_APP_SECRET');
+  if (!cfg.googleClientId) names.push('GOOGLE_CLIENT_ID');
+  if (!cfg.googleClientSecret) names.push('GOOGLE_CLIENT_SECRET');
+  if (cfg.adminUserIds.length === 0) names.push('ADMIN_USER_IDS');
+  return names;
+}
+
+export function getSiteOrigin(req: Request, env: NodeJS.ProcessEnv = process.env): string {
+  const cfg = getConfig(env);
+  if (cfg.publicSiteUrl) return cfg.publicSiteUrl;
+  const u = new URL(req.url);
+  return `${u.protocol}//${u.host}`;
+}
+

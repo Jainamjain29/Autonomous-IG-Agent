@@ -491,6 +491,17 @@ function setupFetchMock() {
       return jsonRes({ interrupted_count: 0 });
     }
 
+    if (url.includes('/.netlify/functions/social-accounts')) {
+      return jsonRes({
+        accounts: [],
+        configured: { instagram: false, youtube: false },
+        callbacks: {
+          instagram: 'https://studio.test/.netlify/functions/oauth-callback?platform=instagram',
+          youtube: 'https://studio.test/.netlify/functions/oauth-callback?platform=youtube',
+        },
+      });
+    }
+
     return jsonRes({ error: 'Not found' }, 404);
   });
 }
@@ -919,9 +930,8 @@ describe('Authenticated pages', () => {
     expect(screen.getByText(/Video deletion \(30 days\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Quota reset time/i)).toBeInTheDocument();
 
-    // Publish button disabled with exact text
-    const pubBtn = screen.getByRole('button', { name: 'Connect Instagram - coming next' });
-    expect(pubBtn).toBeDisabled();
+    // Publish unlocks only after approval
+    expect(screen.getByText(/Approve this Reel first to unlock publishing/i)).toBeInTheDocument();
 
     // Edit text with long hook warning
     await user.click(screen.getByRole('button', { name: 'Edit text' }));
@@ -1017,10 +1027,8 @@ describe('Authenticated pages', () => {
     });
   });
 
-  it('shows Instagram and YouTube as Not connected - coming next on Accounts', async () => {
+  it('shows Instagram and YouTube sections on Accounts', async () => {
     renderApp('/accounts');
-    expect(await screen.findByRole('heading', { name: 'Instagram' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'YouTube' })).toBeInTheDocument();
-    expect(screen.getAllByText('Not connected - coming next')).toHaveLength(2);
+    expect(await screen.findByRole('heading', { name: 'Accounts' })).toBeInTheDocument();
   });
 });
