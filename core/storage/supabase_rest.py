@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import quote
 
 import requests
@@ -810,6 +810,39 @@ class SupabaseRESTStorage(StorageBackend):
         rows = self._parse_json(resp, "update_job") or []
         return rows[0] if isinstance(rows, list) and rows else {}
 
+    def _format_not_in_filter(self, excluded_statuses: Sequence[str]) -> str:
+        statuses = [str(s).strip() for s in excluded_statuses if str(s).strip()]
+        if not statuses:
+            raise ValueError("excluded_statuses must contain at least one non-empty status.")
+        for status in statuses:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", status):
+                raise ValueError(f"Invalid status filter value: {status!r}")
+        return f"not.in.({','.join(statuses)})"
+
+    def update_job_if_not_status(
+        self,
+        job_id: str,
+        excluded_statuses: Sequence[str],
+        patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Conditionally patch a job row if its status is not in excluded_statuses."""
+        body = dict(patch)
+        body.setdefault("updated_at", _now_iso())
+        resp = self._request(
+            "PATCH",
+            "/rest/v1/jobs",
+            params={
+                "id": f"eq.{job_id}",
+                "status": self._format_not_in_filter(excluded_statuses),
+            },
+            json_body=body,
+            headers={"Prefer": "return=representation"},
+        )
+        rows = self._parse_json(resp, "update_job_if_not_status") or []
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            return rows[0]
+        return None
+
     def patch_run(self, run_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         """Patch a run row by id and return the updated representation."""
         body = dict(patch)
@@ -823,6 +856,30 @@ class SupabaseRESTStorage(StorageBackend):
         )
         rows = self._parse_json(resp, "patch_run") or []
         return _normalize_run_row(rows[0]) if isinstance(rows, list) and rows else {}
+
+    def patch_run_if_not_status(
+        self,
+        run_id: str,
+        excluded_statuses: Sequence[str],
+        patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Conditionally patch a run row if its status is not in excluded_statuses."""
+        body = dict(patch)
+        body.setdefault("updated_at", _now_iso())
+        resp = self._request(
+            "PATCH",
+            "/rest/v1/runs",
+            params={
+                "id": f"eq.{run_id}",
+                "status": self._format_not_in_filter(excluded_statuses),
+            },
+            json_body=body,
+            headers={"Prefer": "return=representation"},
+        )
+        rows = self._parse_json(resp, "patch_run_if_not_status") or []
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            return _normalize_run_row(rows[0])
+        return None
 
     def get_run_by_id(self, run_id: str) -> Optional[Dict[str, Any]]:
         """Fetch a run row by id, or None if not found."""

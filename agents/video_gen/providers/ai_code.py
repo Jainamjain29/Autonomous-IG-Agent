@@ -6,6 +6,7 @@ import html
 import io
 import json
 import mimetypes
+import os
 import re
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 import imageio_ffmpeg
 from playwright.sync_api import sync_playwright
@@ -1105,6 +1108,177 @@ def _mean_abs_diff_bytes(buf_a: bytes, buf_b: bytes) -> float:
     return total / float(n)
 
 
+_CHROMIUM_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CACHE_HOME",
+        "FONTCONFIG_PATH",
+        "LD_LIBRARY_PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "DBUS_SESSION_BUS_ADDRESS",
+    }
+)
+_FORBIDDEN_ENV_PREFIXES = ("SUPABASE_", "GITHUB_", "META_", "IG_")
+_FORBIDDEN_ENV_EXACT = frozenset({"SETTINGS_MASTER_KEY"})
+_FORBIDDEN_ENV_SUBSTRINGS = (
+    "KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "CREDENTIAL",
+    "AUTH",
+)
+
+
+def _minimal_chromium_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return a minimal allowlisted environment dict for headless Chromium."""
+    source = os.environ if base_env is None else base_env
+    sanitized: Dict[str, str] = {}
+    for raw_key, raw_val in source.items():
+        if not isinstance(raw_key, str):
+            continue
+        upper_key = raw_key.upper()
+        if upper_key not in _CHROMIUM_ENV_ALLOWLIST:
+            continue
+        if upper_key in _FORBIDDEN_ENV_EXACT:
+            continue
+        if upper_key.startswith(_FORBIDDEN_ENV_PREFIXES):
+            continue
+        if any(sub in upper_key for sub in _FORBIDDEN_ENV_SUBSTRINGS):
+            continue
+        sanitized[raw_key] = str(raw_val)
+    return sanitized
+
+
+def _canonical_file_uri(raw_url: str) -> Optional[str]:
+    """Return a canonical resolved file:// URI, or None if invalid or unsafe."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    if "?" in raw_url or "#" in raw_url:
+        return None
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "file":
+        return None
+    if parts.netloc:
+        return None
+    if not parts.path or parts.path.endswith("/"):
+        return None
+    unquoted_raw = unquote(parts.path)
+    if "\x00" in unquoted_raw or "\\" in unquoted_raw:
+        return None
+    if any(seg == ".." for seg in unquoted_raw.split("/")):
+        return None
+    try:
+        local_path = url2pathname(parts.path)
+        if "\x00" in local_path:
+            return None
+        return Path(local_path).resolve().as_uri()
+    except (ValueError, OSError):
+        return None
+
+
+def _is_allowed_scene_url(raw_url: str, allowed_scene_uri: str) -> bool:
+    """Allow only the exact scene HTML file URI, data: URLs, and about:blank."""
+    if not isinstance(raw_url, str):
+        return False
+    stripped = raw_url.strip()
+    if not stripped:
+        return False
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return False
+    scheme = parts.scheme.lower()
+    if scheme == "data":
+        return True
+    if scheme == "about":
+        return (
+            not parts.netloc
+            and parts.path.lower() == "blank"
+            and "?" not in stripped
+            and "#" not in stripped
+        )
+    if scheme == "file":
+        canonical_allowed = _canonical_file_uri(allowed_scene_uri)
+        canonical_raw = _canonical_file_uri(stripped)
+        if not canonical_allowed or not canonical_raw:
+            return False
+        return canonical_raw == canonical_allowed
+    return False
+
+
+def _safe_close_popup(popup: Any) -> None:
+    try:
+        popup.close()
+    except Exception:
+        pass
+
+
+def _safe_cancel_download(download: Any) -> None:
+    try:
+        download.cancel()
+    except Exception:
+        pass
+
+
+def _create_sandboxed_context_and_page(
+    browser: Any,
+    scene_html_path: Path,
+    *,
+    viewport: Optional[Dict[str, int]] = None,
+    device_scale_factor: Optional[float] = None,
+) -> Tuple[Any, Any]:
+    """Create a sandboxed Playwright context and page restricted to scene_html_path."""
+    allowed_scene_uri = Path(scene_html_path).resolve().as_uri()
+    context_kwargs: Dict[str, Any] = {
+        "accept_downloads": False,
+        "service_workers": "block",
+    }
+    if viewport is not None:
+        context_kwargs["viewport"] = viewport
+    if device_scale_factor is not None:
+        context_kwargs["device_scale_factor"] = device_scale_factor
+
+    context = browser.new_context(**context_kwargs)
+    page = context.new_page()
+
+    def _on_popup(popup: Any) -> None:
+        if popup is not page:
+            _safe_close_popup(popup)
+
+    context.on("page", _on_popup)
+    page.on("download", _safe_cancel_download)
+
+    def handle_route(route: Any) -> None:
+        if _is_allowed_scene_url(route.request.url, allowed_scene_uri):
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/*", handle_route)
+    if hasattr(page, "route_web_socket"):
+        page.route_web_socket("**/*", lambda ws: ws.close())
+
+    return context, page
+
+
 def check_scene_layout(
     html_content: str,
     duration_s: float,
@@ -1137,8 +1311,9 @@ def check_scene_layout(
         html_path.write_text(html_content, encoding="utf-8")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(headless=True, env=_minimal_chromium_env())
             watchdog_fired = False
+            context = None
 
             def _on_watchdog_timeout():
                 nonlocal watchdog_fired
@@ -1153,7 +1328,11 @@ def check_scene_layout(
             watchdog_timer.start()
 
             try:
-                page = browser.new_page(viewport={"width": width, "height": height})
+                context, page = _create_sandboxed_context_and_page(
+                    browser,
+                    html_path,
+                    viewport={"width": width, "height": height},
+                )
 
                 page_errors: List[str] = []
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -1166,15 +1345,6 @@ def check_scene_layout(
                         page_errors.append(text)
 
                 page.on("console", on_console)
-
-                def handle_route(route):
-                    url = route.request.url.lower()
-                    if url.startswith("file:") or url.startswith("data:") or url.startswith("about:"):
-                        route.continue_()
-                    else:
-                        route.abort()
-
-                page.route("**/*", handle_route)
 
                 page.goto(html_path.resolve().as_uri(), wait_until="load", timeout=15000)
 
@@ -1370,6 +1540,11 @@ def check_scene_layout(
                 raise
             finally:
                 watchdog_timer.cancel()
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
                 try:
                     browser.close()
                 except Exception:
@@ -2137,9 +2312,10 @@ class AICodeProvider(VideoProvider):
         stderr_log_path = out_path.with_suffix(".ffmpeg.log")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(headless=True, env=_minimal_chromium_env())
             ffmpeg_proc: Optional[subprocess.Popen] = None
             watchdog_fired = False
+            context = None
 
             def _on_watchdog_timeout():
                 nonlocal watchdog_fired
@@ -2159,7 +2335,11 @@ class AICodeProvider(VideoProvider):
             watchdog_timer.start()
 
             try:
-                page = browser.new_page(viewport={"width": width, "height": height})
+                context, page = _create_sandboxed_context_and_page(
+                    browser,
+                    html_path,
+                    viewport={"width": width, "height": height},
+                )
 
                 page_errors: List[str] = []
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -2172,16 +2352,6 @@ class AICodeProvider(VideoProvider):
                         page_errors.append(text)
 
                 page.on("console", on_console)
-
-                # Sandbox: block all non-file/data requests
-                def handle_route(route):
-                    url = route.request.url.lower()
-                    if url.startswith("file:") or url.startswith("data:") or url.startswith("about:"):
-                        route.continue_()
-                    else:
-                        route.abort()
-
-                page.route("**/*", handle_route)
 
                 # Load HTML file
                 file_url = html_path.resolve().as_uri()
@@ -2278,6 +2448,11 @@ class AICodeProvider(VideoProvider):
                 if ffmpeg_proc and ffmpeg_proc.poll() is None:
                     try:
                         ffmpeg_proc.kill()
+                    except Exception:
+                        pass
+                if context is not None:
+                    try:
+                        context.close()
                     except Exception:
                         pass
                 try:

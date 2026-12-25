@@ -78,11 +78,22 @@ export function createCancelRunHandler(deps: CancelRunDeps = {}) {
       }
 
       const message = 'Cancelled by user.';
+      const updatedRun = await admin.updateRunIfMatch(
+        run.id,
+        userId,
+        { status: run.status },
+        {
+          status: 'CANCELLED',
+          error_message: message,
+        },
+      );
+      if (!updatedRun) {
+        return errorResponse(
+          'This Reel changed while cancelling. Please refresh and try again.',
+          409,
+        );
+      }
       const cancelledJobs = await admin.cancelActiveJobsForRun(run.id, userId, message);
-      const updatedRun = await admin.updateRun(run.id, userId, {
-        status: 'CANCELLED',
-        error_message: message,
-      });
 
       return jsonResponse({
         ok: true,

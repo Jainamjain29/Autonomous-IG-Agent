@@ -160,7 +160,7 @@ class WorkerTests(unittest.TestCase):
         expected_sha = hashlib.sha256(mp4_bytes).hexdigest()
 
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": owner_id, "status": "queued"}},
             runs={
                 run_id: {
                     "id": run_id,
@@ -338,7 +338,7 @@ class WorkerTests(unittest.TestCase):
         )
 
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": owner_id, "status": "queued"}},
             runs={
                 run_id: {
                     "id": run_id,
@@ -388,7 +388,7 @@ class WorkerTests(unittest.TestCase):
         reset_at = "2026-12-25T08:00:00+00:00"
 
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": owner_id, "status": "queued"}},
             runs={
                 run_id: {
                     "id": run_id,
@@ -445,7 +445,7 @@ class WorkerTests(unittest.TestCase):
         ]
 
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": owner_id, "status": "queued"}},
             runs={
                 run_id: {
                     "id": run_id,
@@ -498,7 +498,7 @@ class WorkerTests(unittest.TestCase):
         run_id = "run-char-1"
         owner_id = "user-char-1"
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": owner_id, "status": "queued"}},
             runs={
                 run_id: {
                     "id": run_id,
@@ -543,7 +543,7 @@ class WorkerTests(unittest.TestCase):
         # Fallback when snapshot empty (fresh run without prior work archive, multi-image shape)
         job_id_2 = "job-char-2"
         run_id_2 = "run-char-2"
-        storage.jobs[job_id_2] = {"id": job_id_2, "run_id": run_id_2, "status": "queued"}
+        storage.jobs[job_id_2] = {"id": job_id_2, "run_id": run_id_2, "user_id": owner_id, "status": "queued"}
         storage.runs[run_id_2] = {
             "id": run_id_2,
             "user_id": owner_id,
@@ -577,7 +577,7 @@ class WorkerTests(unittest.TestCase):
         job_id = "job-local"
         run_id = "run-local"
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": "local", "status": "queued"}},
             runs={run_id: {"id": run_id, "user_id": "local", "mode": "topic"}},
         )
         rc = worker.run_worker(
@@ -597,7 +597,7 @@ class WorkerTests(unittest.TestCase):
         run_id = "run-cancel-1"
         owner_id = "user-cancel-1"
         storage = FakeSupabaseStorage(
-            jobs={job_id: {"id": job_id, "run_id": run_id, "status": "queued"}},
+            jobs={job_id: {"id": job_id, "run_id": run_id, "user_id": owner_id, "status": "queued"}},
             runs={run_id: {"id": run_id, "user_id": owner_id, "mode": "topic"}},
         )
         stages_run: List[str] = []
@@ -799,6 +799,250 @@ class WorkflowValidationTests(unittest.TestCase):
             "pillow",
         ):
             self.assertIn(required, joined)
+
+
+class SecurityRegressionTests(unittest.TestCase):
+    """PROMPT 6B reproduction tests for cross-user paths, owner mismatch, cleanup, and cancel races."""
+
+    def _never_run_pipeline(self) -> Any:
+        def _boom(*args: Any, **kwargs: Any) -> str:
+            raise AssertionError("Pipeline must not run on rejected job")
+        return types.SimpleNamespace(execute_run=_boom, resume_run=_boom)
+
+    def test_worker_rejects_cross_user_paths_and_downloads_nothing(self) -> None:
+        cases = [
+            {"work_path": "user-alice/run-1/work.tar.gz"},
+            {"mode": "video", "input_video_path": "user-alice/videos/secret.mp4"},
+            {
+                "character_snapshot": [
+                    {
+                        "id": "c1",
+                        "name": "Stolen",
+                        "description": "",
+                        "images": [{"label": "Front", "storage_path": "user-alice/characters/c1/front.png"}],
+                    }
+                ]
+            },
+            {"work_path": "user-bob/../user-alice/work.tar.gz"},
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                run_row: Dict[str, Any] = {
+                    "id": "run-bob",
+                    "user_id": "user-bob",
+                    "mode": "topic",
+                    "topic": "hi",
+                    "platforms": ["instagram"],
+                    "video_engine": "ai_code",
+                    "status": "QUEUED",
+                }
+                run_row.update(extra)
+                storage = FakeSupabaseStorage(
+                    runs={"run-bob": run_row},
+                    jobs={
+                        "job-bob": {
+                            "id": "job-bob",
+                            "user_id": "user-bob",
+                            "run_id": "run-bob",
+                            "status": "queued",
+                        }
+                    },
+                    objects={
+                        ("work", "user-alice/run-1/work.tar.gz"): b"secret",
+                        ("uploads", "user-alice/videos/secret.mp4"): b"secret",
+                        ("uploads", "user-alice/characters/c1/front.png"): b"secret",
+                    },
+                )
+
+                dl_calls: List[Tuple[str, str]] = []
+                orig_dl = storage.download_object
+
+                def _spy_dl(bucket: str, path: str, dest: Any) -> bool:
+                    dl_calls.append((bucket, path))
+                    return orig_dl(bucket, path, dest)
+
+                storage.download_object = _spy_dl  # type: ignore[method-assign]
+
+                log_buf = io.StringIO()
+                with tempfile.TemporaryDirectory() as tmp:
+                    rc = worker.run_worker(
+                        "job-bob",
+                        storage=storage,
+                        pipeline_module=self._never_run_pipeline(),
+                        temp_root=tmp,
+                        heartbeat_interval_s=60.0,
+                        log_stream=log_buf,
+                    )
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(dl_calls, [])
+                self.assertEqual(storage.runs["run-bob"]["status"], "FAILED")
+                self.assertNotIn("user-alice", log_buf.getvalue())
+
+    def test_worker_rejects_mismatched_job_and_run_owner_without_downloading(self) -> None:
+        storage = FakeSupabaseStorage(
+            runs={
+                "run-alice": {
+                    "id": "run-alice",
+                    "user_id": "user-alice",
+                    "mode": "topic",
+                    "topic": "hi",
+                    "platforms": ["instagram"],
+                    "video_engine": "ai_code",
+                    "status": "QUEUED",
+                }
+            },
+            jobs={
+                "job-bob": {
+                    "id": "job-bob",
+                    "user_id": "user-bob",
+                    "run_id": "run-alice",
+                    "status": "queued",
+                }
+            },
+        )
+        dl_calls: List[Tuple[str, str]] = []
+        storage.download_object = lambda b, p, d: dl_calls.append((b, p))  # type: ignore[method-assign]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = worker.run_worker(
+                "job-bob",
+                storage=storage,
+                pipeline_module=self._never_run_pipeline(),
+                temp_root=tmp,
+                heartbeat_interval_s=60.0,
+                log_stream=io.StringIO(),
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(dl_calls, [])
+        self.assertEqual(storage.runs["run-alice"]["status"], "FAILED")
+        self.assertIn("owner", storage.runs["run-alice"]["error_message"].lower())
+
+    def test_cleanup_skips_cross_user_paths_counts_errors_and_never_logs_paths(self) -> None:
+        now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+        storage = FakeSupabaseStorage(
+            objects={
+                ("work", "user-alice/r1/work.tar.gz"): b"alice-work",
+                ("reels", "user-alice/r1/reel.mp4"): b"alice-video",
+                ("reels", "user-alice/r1/thumb.jpg"): b"alice-thumb",
+            },
+            runs={
+                "run-bob-bad": {
+                    "id": "run-bob-bad",
+                    "user_id": "user-bob",
+                    "work_path": "user-alice/r1/work.tar.gz",
+                    "video_path": "user-alice/r1/reel.mp4",
+                    "thumbnail_path": "user-alice/r1/thumb.jpg",
+                    "work_expires_at": "2026-12-20T00:00:00+00:00",
+                    "video_expires_at": "2026-12-20T00:00:00+00:00",
+                }
+            },
+        )
+        del_calls: List[Tuple[str, str]] = []
+        orig_del = storage.delete_object
+
+        def _spy_del(bucket: str, path: str) -> bool:
+            del_calls.append((bucket, path))
+            return orig_del(bucket, path)
+
+        storage.delete_object = _spy_del  # type: ignore[method-assign]
+
+        log_buf = io.StringIO()
+        res = cleanup.run_cleanup(storage=storage, dry_run=False, now=now, log_stream=log_buf)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(del_calls, [])
+        self.assertGreaterEqual(res["errors"], 3)
+        self.assertIn(("work", "user-alice/r1/work.tar.gz"), storage.objects)
+        self.assertIn(("reels", "user-alice/r1/reel.mp4"), storage.objects)
+        self.assertIn(("reels", "user-alice/r1/thumb.jpg"), storage.objects)
+        logs = log_buf.getvalue()
+        self.assertNotIn("user-alice", logs)
+        self.assertNotIn("user-bob", logs)
+        self.assertNotIn("run-bob-bad", logs)
+        self.assertNotIn("reel.mp4", logs)
+
+    def test_cancel_during_final_upload_keeps_cancelled_status(self) -> None:
+        mp4_bytes = b"\x00\x00\x00\x18ftypmp42FAKE_VIDEO"
+        storage = FakeSupabaseStorage(
+            runs={
+                "run-cancel-race": {
+                    "id": "run-cancel-race",
+                    "user_id": "user-alice",
+                    "mode": "topic",
+                    "topic": "race",
+                    "platforms": ["instagram"],
+                    "video_engine": "ai_code",
+                    "status": "QUEUED",
+                }
+            },
+            jobs={
+                "job-cancel-race": {
+                    "id": "job-cancel-race",
+                    "user_id": "user-alice",
+                    "run_id": "run-cancel-race",
+                    "status": "queued",
+                }
+            },
+        )
+
+        orig_upload = storage.upload_object
+
+        def _cancel_on_upload(bucket: str, path: str, src: Any, content_type: str, upsert: bool = True) -> str:
+            res = orig_upload(bucket, path, src, content_type=content_type, upsert=upsert)
+            # Simulate user cancelling right during the final MP4 upload.
+            storage.runs["run-cancel-race"]["status"] = "CANCELLED"
+            storage.jobs["job-cancel-race"]["status"] = "cancelled"
+            return res
+
+        storage.upload_object = _cancel_on_upload  # type: ignore[method-assign]
+
+        def _patch_run_if_not(rid: str, excluded: Any, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            cur = str(storage.runs[rid].get("status") or "").upper()
+            if cur in {s.upper() for s in excluded}:
+                return None
+            storage.runs[rid].update(patch)
+            return dict(storage.runs[rid])
+
+        def _update_job_if_not(jid: str, excluded: Any, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            cur = str(storage.jobs[jid].get("status") or "").lower()
+            if cur in {s.lower() for s in excluded}:
+                return None
+            storage.jobs[jid].update(patch)
+            return dict(storage.jobs[jid])
+
+        storage.patch_run_if_not_status = _patch_run_if_not  # type: ignore[attr-defined]
+        storage.update_job_if_not_status = _update_job_if_not  # type: ignore[attr-defined]
+
+        def _fake_exec(rid: str, base_dir: Path, user_id: str) -> str:
+            run_dir = Path(base_dir) / rid
+            (run_dir / "sync_merge").mkdir(parents=True, exist_ok=True)
+            (run_dir / "sync_merge" / "final.mp4").write_bytes(mp4_bytes)
+            (run_dir / "sync_merge" / "output.json").write_text(
+                json.dumps({"video_path": "sync_merge/final.mp4"}), encoding="utf-8"
+            )
+            (run_dir / "qc").mkdir(parents=True, exist_ok=True)
+            (run_dir / "qc" / "report.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+            (run_dir / "run.json").write_text(
+                json.dumps({"run_id": rid, "user_id": user_id, "status": "PENDING_APPROVAL", "stages": {}}),
+                encoding="utf-8",
+            )
+            return rid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = worker.run_worker(
+                "job-cancel-race",
+                storage=storage,
+                pipeline_module=types.SimpleNamespace(execute_run=_fake_exec, resume_run=_fake_exec),
+                temp_root=tmp,
+                heartbeat_interval_s=60.0,
+                log_stream=io.StringIO(),
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(storage.runs["run-cancel-race"]["status"], "CANCELLED")
+        self.assertEqual(storage.jobs["job-cancel-race"]["status"], "cancelled")
 
 
 if __name__ == "__main__":

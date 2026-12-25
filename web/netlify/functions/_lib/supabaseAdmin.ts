@@ -23,6 +23,7 @@ export interface RunRow {
   rejected_reason?: string | null;
   error_message?: string | null;
   character_snapshot?: unknown;
+  input_video_path?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -73,6 +74,7 @@ export interface JobRow {
 
 export interface RunCharacterRow {
   run_id: string;
+  user_id?: string;
   character_id: string;
   sort_order?: number;
   [key: string]: unknown;
@@ -88,6 +90,7 @@ export interface CharacterRow {
 
 export interface CharacterImageRow {
   id: string;
+  user_id?: string;
   character_id: string;
   storage_path?: string;
   label?: string;
@@ -132,6 +135,12 @@ export interface SupabaseAdminClient {
     userId: string,
     patch: Partial<RunRow>,
   ): Promise<RunRow>;
+  updateRunIfMatch(
+    runId: string,
+    userId: string,
+    match: { status: string; updated_at?: string },
+    patch: Partial<RunRow>,
+  ): Promise<RunRow | null>;
 
   listAgentSettings(userId: string): Promise<AgentSettingRow[]>;
 
@@ -155,6 +164,22 @@ export interface SupabaseAdminClient {
     runId: string,
     userId: string,
   ): Promise<Array<Record<string, unknown>>>;
+}
+
+export function isSafeUserPath(path: string, userId: string): boolean {
+  if (!path || !userId || path !== path.trim()) {
+    return false;
+  }
+  if (
+    path.startsWith('/') ||
+    path.includes('..') ||
+    path.includes('//') ||
+    path.includes('\\') ||
+    path.includes('\0')
+  ) {
+    return false;
+  }
+  return path.startsWith(`${userId}/`) && path.length > userId.length + 1;
 }
 
 export function stripApiKeySecret(row: ApiKeyMetadata | ApiKeyRow): ApiKeyMetadata {
@@ -345,6 +370,31 @@ export function createSupabaseAdmin(
       return rows[0];
     },
 
+    async updateRunIfMatch(
+      runId: string,
+      userId: string,
+      match: { status: string; updated_at?: string },
+      patch: Partial<RunRow>,
+    ): Promise<RunRow | null> {
+      const qs = new URLSearchParams({
+        id: `eq.${runId}`,
+        user_id: `eq.${userId}`,
+        status: `eq.${match.status}`,
+      });
+      if (typeof match.updated_at === 'string' && match.updated_at.length > 0) {
+        qs.set('updated_at', `eq.${match.updated_at}`);
+      }
+      const rows = await rest<RunRow[]>(`runs?${qs.toString()}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          ...patch,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      return rows?.[0] ?? null;
+    },
+
     async listAgentSettings(userId: string): Promise<AgentSettingRow[]> {
       const qs = new URLSearchParams({
         select: 'user_id,agent,provider,model,backup_provider,backup_model',
@@ -442,9 +492,14 @@ export function createSupabaseAdmin(
       const rcQs = new URLSearchParams({
         select: '*',
         run_id: `eq.${runId}`,
+        user_id: `eq.${userId}`,
         order: 'sort_order.asc',
       });
-      const links = (await rest<RunCharacterRow[]>(`run_characters?${rcQs.toString()}`)) ?? [];
+      const rawLinks =
+        (await rest<RunCharacterRow[]>(`run_characters?${rcQs.toString()}`)) ?? [];
+      const links = rawLinks.filter(
+        (l) => l.user_id === undefined || l.user_id === null || l.user_id === userId,
+      );
       if (links.length === 0) {
         return [];
       }
@@ -465,15 +520,17 @@ export function createSupabaseAdmin(
       const characters = (await rest<CharacterRow[]>(`characters?${charQs.toString()}`)) ?? [];
       const charById = new Map<string, CharacterRow>();
       for (const c of characters) {
+        if (c.user_id !== userId) continue;
         charById.set(c.id, c);
       }
 
-      const ownedIds = characters.map((c) => c.id);
+      const ownedIds = Array.from(charById.keys());
       let images: CharacterImageRow[] = [];
       if (ownedIds.length > 0) {
         const imgQs = new URLSearchParams({
           select: '*',
           character_id: `in.(${ownedIds.join(',')})`,
+          user_id: `eq.${userId}`,
           order: 'sort_order.asc',
         });
         images = (await rest<CharacterImageRow[]>(`character_images?${imgQs.toString()}`)) ?? [];
@@ -481,6 +538,17 @@ export function createSupabaseAdmin(
 
       const imagesByChar = new Map<string, CharacterImageRow[]>();
       for (const img of images) {
+        if (
+          img.user_id !== undefined &&
+          img.user_id !== null &&
+          img.user_id !== userId
+        ) {
+          continue;
+        }
+        const storagePath = String(img.storage_path ?? '');
+        if (!isSafeUserPath(storagePath, userId)) {
+          continue;
+        }
         const list = imagesByChar.get(img.character_id) ?? [];
         list.push(img);
         imagesByChar.set(img.character_id, list);
@@ -492,7 +560,7 @@ export function createSupabaseAdmin(
         if (!c) continue;
         const charImages = (imagesByChar.get(c.id) ?? []).map((img) => ({
           id: img.id,
-          storage_path: img.storage_path ?? '',
+          storage_path: String(img.storage_path ?? ''),
           label: img.label ?? '',
           sort_order: img.sort_order ?? 0,
         }));

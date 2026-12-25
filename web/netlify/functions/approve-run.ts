@@ -126,12 +126,23 @@ export function createApproveRunHandler(deps: ApproveRunDeps = {}) {
 
       const approvedAt = now().toISOString();
 
-      const updatedRun = await admin.updateRun(run.id, userId, {
-        status: 'APPROVED',
-        approval_hash: approvalHash,
-        approved_at: approvedAt,
-        rejected_reason: '',
-      });
+      const updatedRun = await admin.updateRunIfMatch(
+        run.id,
+        userId,
+        { status: run.status, updated_at: run.updated_at },
+        {
+          status: 'APPROVED',
+          approval_hash: approvalHash,
+          approved_at: approvedAt,
+          rejected_reason: '',
+        },
+      );
+      if (!updatedRun) {
+        return errorResponse(
+          'This Reel changed while approving. Please refresh and try again.',
+          409,
+        );
+      }
 
       return jsonResponse({
         ok: true,

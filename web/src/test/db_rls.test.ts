@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto';
@@ -16,6 +16,7 @@ const MIGRATION_0002_PATH = resolve(
   __dirname,
   '../../../supabase/migrations/0002_engine.sql',
 );
+const PASTE_DIR = resolve(__dirname, '../../../supabase/paste');
 
 const BOOTSTRAP_SQL = `
   do $$
@@ -317,7 +318,7 @@ describe('0002_engine.sql migration & RLS policies', () => {
          values ($1, 'topic', 'RUNNING')`,
         [USER_A],
       ),
-    ).rejects.toThrow(/row-level security/i);
+    ).rejects.toThrow(/new runs must start as DRAFT|row-level security/i);
 
     // User A cannot change status.
     await expect(
@@ -353,6 +354,7 @@ describe('0002_engine.sql migration & RLS policies', () => {
       ['work_expires_at', 'now()'],
       ['video_expires_at', 'now()'],
       ['character_snapshot', `'[{"name":"x"}]'::jsonb`],
+      ['run_folder_id', `'folder-a'`],
     ]) {
       await expect(
         asUserA(
@@ -985,5 +987,335 @@ describe('0002_engine.sql migration & RLS policies', () => {
       { id: 'uploads', public: false, file_size_limit: 52428800 },
       { id: 'work', public: false, file_size_limit: 52428800 },
     ]);
+  });
+
+  it('rejects server-managed fields and unsafe paths on run insert/update', async () => {
+    // Verify is_safe_user_path edge cases directly.
+    for (const bad of [
+      null,
+      '',
+      ` ${USER_B}/a.mp4`,
+      `${USER_B}/a.mp4 `,
+      `/${USER_B}/a.mp4`,
+      `${USER_B}/../${USER_A}/a.mp4`,
+      `${USER_B}//a.mp4`,
+      `${USER_B}\\a.mp4`,
+      `${USER_B}/`,
+      `${USER_A}/a.mp4`,
+    ]) {
+      const check = await asUserB<{ ok: boolean }>(
+        db,
+        'select public.is_safe_user_path($1, $2::uuid) as ok',
+        [bad, USER_B],
+      );
+      expect(check.rows[0].ok).toBe(false);
+    }
+    const nullUserCheck = await asUserB<{ ok: boolean }>(
+      db,
+      'select public.is_safe_user_path($1, null::uuid) as ok',
+      [`${USER_B}/a.mp4`],
+    );
+    expect(nullUserCheck.rows[0].ok).toBe(false);
+
+    // User B cannot insert a run with any non-default server-managed field.
+    for (const [col, expr] of [
+      ['work_path', `'${USER_A}/work'`],
+      ['video_path', `'${USER_A}/video.mp4'`],
+      ['thumbnail_path', `'${USER_A}/thumb.jpg'`],
+      ['video_expires_at', 'now()'],
+      ['work_expires_at', 'now()'],
+      ['character_snapshot', `'[{"id":"x"}]'::jsonb`],
+      ['run_folder_id', `'folder-123'`],
+      ['title', `'Forged title'`],
+      ['caption', `'Forged caption'`],
+      ['hashtags', `array['forged']::text[]`],
+      ['script_result', `'Forged script'`],
+      ['approval_hash', `'forged'`],
+      ['approved_at', 'now()'],
+      ['qc_report', `'{"ok":true}'::jsonb`],
+      ['stages', `'{"done":true}'::jsonb`],
+      ['quota_reset_at', 'now()'],
+      ['error_message', `'forged'`],
+      ['finished_at', 'now()'],
+      ['rejected_reason', `'forged'`],
+    ]) {
+      await expect(
+        asUserB(
+          db,
+          `insert into public.runs (user_id, mode, ${col})
+           values ($1, 'topic', ${expr})`,
+          [USER_B],
+        ),
+      ).rejects.toThrow(/server-managed run fields must be default/i);
+    }
+
+    // User B cannot insert a run with User A's or unsafe input_video_path.
+    for (const badPath of [
+      `${USER_A}/input.mp4`,
+      `${USER_B}/../${USER_A}/input.mp4`,
+      `${USER_B}//input.mp4`,
+      `${USER_B}\\input.mp4`,
+      `/${USER_B}/input.mp4`,
+      `${USER_B}/`,
+    ]) {
+      await expect(
+        asUserB(
+          db,
+          `insert into public.runs (user_id, mode, input_video_path)
+           values ($1, 'video', $2)`,
+          [USER_B, badPath],
+        ),
+      ).rejects.toThrow(/invalid input_video_path/i);
+    }
+
+    // Valid input_video_path for User B succeeds on INSERT and UPDATE.
+    const created = await asUserB<{ id: string }>(
+      db,
+      `insert into public.runs (user_id, mode, input_video_path)
+       values ($1, 'video', $2) returning id`,
+      [USER_B, `${USER_B}/inputs/clip.mp4`],
+    );
+    const runBId = created.rows[0].id;
+
+    await asUserB(
+      db,
+      `update public.runs set input_video_path = $2 where id = $1`,
+      [runBId, `${USER_B}/inputs/clip2.mp4`],
+    );
+    await asUserB(
+      db,
+      `update public.runs set input_video_path = '' where id = $1`,
+      [runBId],
+    );
+
+    // User B cannot update input_video_path to User A's path or unsafe paths.
+    for (const badPath of [
+      `${USER_A}/input.mp4`,
+      `${USER_B}/../${USER_A}/input.mp4`,
+      `${USER_B}//input.mp4`,
+      `${USER_B}\\input.mp4`,
+      `/${USER_B}/input.mp4`,
+    ]) {
+      await expect(
+        asUserB(
+          db,
+          `update public.runs set input_video_path = $2 where id = $1`,
+          [runBId, badPath],
+        ),
+      ).rejects.toThrow(/invalid input_video_path/i);
+    }
+
+    // User B cannot update run_folder_id.
+    await expect(
+      asUserB(
+        db,
+        `update public.runs set run_folder_id = 'stolen' where id = $1`,
+        [runBId],
+      ),
+    ).rejects.toThrow(/server-managed run fields/i);
+  });
+
+  it('rejects cross-user and traversal character_images.storage_path', async () => {
+    const charB = await asUserB<{ id: string }>(
+      db,
+      `insert into public.characters (user_id, name)
+       values ($1, 'Path Test Char') returning id`,
+      [USER_B],
+    );
+    const charBId = charB.rows[0].id;
+
+    const badPaths = [
+      `${USER_A}/char/1.png`,
+      `${USER_B}/../${USER_A}/char/1.png`,
+      `${USER_B}//char/1.png`,
+      `${USER_B}\\char\\1.png`,
+      `/${USER_B}/char/1.png`,
+      `${USER_B}/`,
+      '',
+    ];
+
+    for (const badPath of badPaths) {
+      await expect(
+        asUserB(
+          db,
+          `insert into public.character_images
+             (character_id, user_id, storage_path, label, mime_type, size_bytes)
+           values ($1, $2, $3, 'Bad', 'image/png', 1024)`,
+          [charBId, USER_B, badPath],
+        ),
+      ).rejects.toThrow(/invalid storage_path/i);
+    }
+
+    // service_role is also guarded against unsafe storage_path.
+    await expect(
+      asService(
+        db,
+        `insert into public.character_images
+           (character_id, user_id, storage_path, label, mime_type, size_bytes)
+         values ($1, $2, $3, 'BadSvc', 'image/png', 1024)`,
+        [charBId, USER_B, `${USER_A}/char/bad.png`],
+      ),
+    ).rejects.toThrow(/invalid storage_path/i);
+
+    // Valid insert succeeds; updating storage_path to unsafe value fails.
+    const img = await asUserB<{ id: string }>(
+      db,
+      `insert into public.character_images
+         (character_id, user_id, storage_path, label, mime_type, size_bytes)
+       values ($1, $2, $3, 'Good', 'image/png', 1024) returning id`,
+      [charBId, USER_B, `${USER_B}/char/good.png`],
+    );
+
+    for (const badPath of badPaths) {
+      await expect(
+        asUserB(
+          db,
+          `update public.character_images set storage_path = $2 where id = $1`,
+          [img.rows[0].id, badPath],
+        ),
+      ).rejects.toThrow(/invalid storage_path/i);
+    }
+  });
+
+  it('rejects claiming stale queued jobs and protects terminal runs', async () => {
+    const users = [
+      '33333333-3333-4333-8333-333333333333',
+      '44444444-4444-4444-8444-444444444444',
+      '55555555-5555-4555-8555-555555555555',
+      '66666666-6666-4666-8666-666666666666',
+    ];
+    for (const [idx, uid] of users.entries()) {
+      await db.query(
+        `insert into auth.users (id, email) values ($1, $2)`,
+        [uid, `u${idx + 3}@example.com`],
+      );
+    }
+
+    const createRunAndStaleQueuedJob = async (
+      uid: string,
+      runStatus: string,
+    ) => {
+      const r = await asService<{ id: string }>(
+        db,
+        `insert into public.runs (user_id, mode, topic, status)
+         values ($1, 'topic', $2, $3) returning id`,
+        [uid, `Stale ${runStatus}`, runStatus],
+      );
+      const j = await asService<{ id: string }>(
+        db,
+        `insert into public.jobs (user_id, run_id, type, status, created_at)
+         values ($1, $2, 'make_reel', 'queued', now() - interval '16 minutes')
+         returning id`,
+        [uid, r.rows[0].id],
+      );
+      return { runId: r.rows[0].id, jobId: j.rows[0].id };
+    };
+
+    const queuedCase = await createRunAndStaleQueuedJob(users[0], 'DRAFT');
+    const cancelledCase = await createRunAndStaleQueuedJob(users[1], 'CANCELLED');
+    const approvedCase = await createRunAndStaleQueuedJob(users[2], 'APPROVED');
+    const pendingCase = await createRunAndStaleQueuedJob(
+      users[3],
+      'PENDING_APPROVAL',
+    );
+
+    // Late worker cannot claim a job queued for 16 minutes.
+    const lateClaim = await asService(
+      db,
+      'select * from public.claim_job($1)',
+      [queuedCase.jobId],
+    );
+    expect(lateClaim.rows).toEqual([]);
+
+    // Non-service callers cannot execute mark_stale_jobs(int, int).
+    await expect(
+      asUserA(db, 'select public.mark_stale_jobs(10, 15)'),
+    ).rejects.toThrow(/permission denied/i);
+
+    // Old 1-arg signature must not exist (no overload ambiguity).
+    const overloads = await asService<{ count: string }>(
+      db,
+      `select count(*)::text as count
+       from pg_proc p
+       join pg_namespace n on n.oid = p.pronamespace
+       where n.nspname = 'public' and p.proname = 'mark_stale_jobs'`,
+    );
+    expect(Number(overloads.rows[0].count)).toBe(1);
+
+    // mark_stale_jobs(10, 15) interrupts all 4 stale queued jobs.
+    const marked = await asService<{ mark_stale_jobs: number }>(
+      db,
+      'select public.mark_stale_jobs(10, 15)',
+    );
+    expect(marked.rows[0].mark_stale_jobs).toBe(4);
+
+    for (const c of [queuedCase, cancelledCase, approvedCase, pendingCase]) {
+      const jc = await asService<{ status: string; error: string }>(
+        db,
+        'select status, error from public.jobs where id = $1',
+        [c.jobId],
+      );
+      expect(jc.rows[0].status).toBe('interrupted');
+      expect(jc.rows[0].error.length).toBeGreaterThan(0);
+    }
+
+    // Active DRAFT run becomes INTERRUPTED; protected statuses stay unchanged.
+    const statusOf = async (id: string) =>
+      (
+        await asService<{ status: string }>(
+          db,
+          'select status from public.runs where id = $1',
+          [id],
+        )
+      ).rows[0].status;
+
+    expect(await statusOf(queuedCase.runId)).toBe('INTERRUPTED');
+    expect(await statusOf(cancelledCase.runId)).toBe('CANCELLED');
+    expect(await statusOf(approvedCase.runId)).toBe('APPROVED');
+    expect(await statusOf(pendingCase.runId)).toBe('PENDING_APPROVAL');
+  });
+
+  it('splits 0002_engine.sql into idempotent <=200-line paste parts', async () => {
+    const partNames = readdirSync(PASTE_DIR)
+      .filter((name) => /^0002_part\d+\.sql$/.test(name))
+      .sort((a, b) => {
+        const na = Number(a.match(/\d+/g)?.[1] ?? 0);
+        const nb = Number(b.match(/\d+/g)?.[1] ?? 0);
+        return na - nb;
+      });
+
+    expect(partNames.length).toBeGreaterThan(1);
+
+    const partContents = partNames.map((name) => {
+      const buf = readFileSync(resolve(PASTE_DIR, name));
+      const text = buf.toString('utf8');
+      const lineCount = text.split(/\r?\n/).filter((_, i, arr) => {
+        return !(i === arr.length - 1 && text.endsWith('\n'));
+      }).length;
+      expect(lineCount, `${name} line count`).toBeLessThanOrEqual(200);
+      return { name, buf, text };
+    });
+
+    // Exact byte-for-byte concatenation must match 0002_engine.sql.
+    const expectedBuf = readFileSync(MIGRATION_0002_PATH);
+    const joinedBuf = Buffer.concat(partContents.map((p) => p.buf));
+    expect(joinedBuf.equals(expectedBuf)).toBe(true);
+
+    // Every part runs individually in order on a fresh DB, and twice cleanly.
+    const freshDb = new PGlite({ extensions: { pgcrypto } });
+    try {
+      await freshDb.exec(BOOTSTRAP_SQL);
+      await freshDb.exec(sql0001);
+      for (const pass of [1, 2]) {
+        for (const part of partContents) {
+          await expect(
+            freshDb.exec(part.text),
+            `${part.name} pass ${pass}`,
+          ).resolves.toBeDefined();
+        }
+      }
+    } finally {
+      await freshDb.close();
+    }
   });
 });

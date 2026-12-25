@@ -34,6 +34,7 @@ os.environ["IG_AGENT_DISABLE_DOTENV"] = "1"
 from core.contracts import CharacterImage, CharacterModel, RunSpec  # noqa: E402
 from core.llm.providers import redact_secrets  # noqa: E402
 from core.storage import get_storage, set_default_storage  # noqa: E402
+from scripts.cleanup import validate_owner_path  # noqa: E402
 
 STAGE_LABELS: Dict[str, str] = {
     "content": "Content & Script",
@@ -354,18 +355,152 @@ def _resolve_final_video_path(run_dir: Path, spec: RunSpec) -> Optional[Path]:
     return None
 
 
+def _safe_patch_run(
+    storage: Any,
+    run_id: str,
+    patch: Dict[str, Any],
+    exclude_statuses: Sequence[str] = ("CANCELLED",),
+) -> Optional[Dict[str, Any]]:
+    """Patch a run unless its current status is in `exclude_statuses`.
+
+    Uses `storage.patch_run_if_not_status` when available for atomic
+    conditional updates; otherwise falls back to a status check before
+    calling `storage.patch_run`. Returns `None` if skipped due to status.
+    """
+    excluded = {str(s).upper() for s in exclude_statuses}
+    conditional = getattr(storage, "patch_run_if_not_status", None)
+    if callable(conditional):
+        return conditional(run_id, patch, exclude_statuses=tuple(exclude_statuses))
+
+    current = storage.get_run_by_id(run_id)
+    if isinstance(current, dict) and str(current.get("status") or "").upper() in excluded:
+        return None
+    result = storage.patch_run(run_id, patch)
+    if isinstance(result, dict):
+        return result
+    return {} if result is None else result
+
+
+def _safe_update_job(
+    storage: Any,
+    job_id: str,
+    patch: Dict[str, Any],
+    exclude_statuses: Sequence[str] = ("cancelled",),
+) -> Optional[Dict[str, Any]]:
+    """Update a job unless its current status is in `exclude_statuses`.
+
+    Uses `storage.update_job_if_not_status` when available for atomic
+    conditional updates; otherwise falls back to a status check before
+    calling `storage.update_job`. Returns `None` if skipped due to status.
+    """
+    excluded = {str(s).lower() for s in exclude_statuses}
+    conditional = getattr(storage, "update_job_if_not_status", None)
+    if callable(conditional):
+        return conditional(job_id, patch, exclude_statuses=tuple(exclude_statuses))
+
+    current = storage.get_job(job_id)
+    if isinstance(current, dict) and str(current.get("status") or "").lower() in excluded:
+        return None
+    result = storage.update_job(job_id, patch)
+    if isinstance(result, dict):
+        return result
+    return {} if result is None else result
+
+
+def _is_cancelled(
+    storage: Any,
+    job_id: str,
+    run_id: str,
+    cancel_event: threading.Event,
+) -> bool:
+    if cancel_event.is_set():
+        return True
+    try:
+        job = storage.get_job(job_id)
+        if isinstance(job, dict) and str(job.get("status") or "").lower() == "cancelled":
+            cancel_event.set()
+            return True
+    except Exception:
+        pass
+    try:
+        run = storage.get_run_by_id(run_id)
+        if isinstance(run, dict) and str(run.get("status") or "").upper() == "CANCELLED":
+            cancel_event.set()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+_IMAGE_PATH_KEYS = ("path", "image_path", "storage_path")
+
+
+def _extract_remote_path(entry: Dict[str, Any], keys: Sequence[str]) -> Optional[str]:
+    for key in keys:
+        val = entry.get(key)
+        if val is None:
+            continue
+        text = str(val)
+        if text != "":
+            return text
+    return None
+
+
+def _load_raw_characters(
+    run_row: Dict[str, Any],
+    run_id: str,
+    storage: Any,
+) -> List[Dict[str, Any]]:
+    """Prefer frozen character_snapshot on the run row; fall back to get_run_characters()."""
+    snapshot = run_row.get("character_snapshot")
+    if isinstance(snapshot, list) and snapshot:
+        return [c for c in snapshot if isinstance(c, dict)]
+    if hasattr(storage, "get_run_characters"):
+        fetched = storage.get_run_characters(run_id)
+        if isinstance(fetched, list):
+            return [c for c in fetched if isinstance(c, dict)]
+    return []
+
+
+def _validate_character_paths(raw_chars: List[Dict[str, Any]], owner_id: str) -> None:
+    """Validate every non-empty image path in character rows before downloading anything."""
+    for ch in raw_chars:
+        raw_imgs = ch.get("images")
+        if isinstance(raw_imgs, list) and raw_imgs:
+            for img in raw_imgs:
+                if not isinstance(img, dict):
+                    continue
+                for key in _IMAGE_PATH_KEYS:
+                    val = img.get(key)
+                    if val is not None and str(val) != "":
+                        validate_owner_path(str(val), owner_id, bucket=UPLOADS_BUCKET)
+        else:
+            for key in _IMAGE_PATH_KEYS:
+                val = ch.get(key)
+                if val is not None and str(val) != "":
+                    validate_owner_path(str(val), owner_id, bucket=UPLOADS_BUCKET)
+
+
 def _download_optional_object(
     storage: Any,
     bucket: str,
     path: str,
     dest: Path,
+    *,
+    owner_id: Optional[str] = None,
 ) -> bool:
-    clean_path = _strip_bucket_prefix(bucket, path)
+    if owner_id is not None:
+        clean_path = validate_owner_path(path, owner_id, bucket=bucket)
+    else:
+        clean_path = _strip_bucket_prefix(bucket, path)
     if not clean_path:
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         result = storage.download_object(bucket, clean_path, str(dest))
+    except PermissionError:
+        dest.unlink(missing_ok=True)
+        raise
     except Exception as exc:
         if _is_not_found_error(exc):
             dest.unlink(missing_ok=True)
@@ -383,6 +518,8 @@ def _build_run_spec(
     run_id: str,
     run_dir: Path,
     storage: Any,
+    *,
+    raw_chars: Optional[List[Dict[str, Any]]] = None,
 ) -> RunSpec:
     raw_mode = str(run_row.get("mode") or "generate").strip().lower()
     mode = _MODE_MAP.get(raw_mode, "generate")
@@ -397,23 +534,26 @@ def _build_run_spec(
     if isinstance(run_row.get("extra"), dict):
         extra.update(run_row["extra"])
 
-    video_path: Optional[str] = None
-    input_video_path = str(run_row.get("input_video_path") or "").strip()
-    if mode == "video" and input_video_path:
-        suffix = Path(input_video_path).suffix or ".mp4"
-        local_video = run_dir / "inputs" / f"input_video{suffix}"
-        if _download_optional_object(storage, UPLOADS_BUCKET, input_video_path, local_video):
-            video_path = str(local_video)
+    # Pre-validate all input storage paths before issuing any download.
+    validated_input_video: Optional[str] = None
+    raw_input_video = run_row.get("input_video_path")
+    if mode == "video" and raw_input_video is not None and str(raw_input_video) != "":
+        validated_input_video = validate_owner_path(
+            str(raw_input_video), owner_id, bucket=UPLOADS_BUCKET
+        )
 
-    # Prefer frozen character_snapshot on the run row; fall back to get_run_characters().
-    snapshot = run_row.get("character_snapshot")
-    raw_chars: List[Dict[str, Any]] = []
-    if isinstance(snapshot, list) and snapshot:
-        raw_chars = [c for c in snapshot if isinstance(c, dict)]
-    elif hasattr(storage, "get_run_characters"):
-        fetched = storage.get_run_characters(run_id)
-        if isinstance(fetched, list):
-            raw_chars = [c for c in fetched if isinstance(c, dict)]
+    if raw_chars is None:
+        raw_chars = _load_raw_characters(run_row, run_id, storage)
+    _validate_character_paths(raw_chars, owner_id)
+
+    video_path: Optional[str] = None
+    if validated_input_video:
+        suffix = Path(validated_input_video).suffix or ".mp4"
+        local_video = run_dir / "inputs" / f"input_video{suffix}"
+        if _download_optional_object(
+            storage, UPLOADS_BUCKET, validated_input_video, local_video, owner_id=owner_id
+        ):
+            video_path = str(local_video)
 
     character_models: List[CharacterModel] = []
     first_local_image: Optional[str] = None
@@ -434,14 +574,15 @@ def _build_run_spec(
             for img_idx, img in enumerate(raw_imgs):
                 if not isinstance(img, dict):
                     continue
-                remote_path = str(
-                    img.get("path") or img.get("image_path") or img.get("storage_path") or ""
-                ).strip()
+                remote_path = _extract_remote_path(img, _IMAGE_PATH_KEYS)
                 if not remote_path:
                     continue
-                suffix = Path(remote_path).suffix or ".png"
+                safe_remote = validate_owner_path(remote_path, owner_id, bucket=UPLOADS_BUCKET)
+                suffix = Path(safe_remote).suffix or ".png"
                 local_img = run_dir / "inputs" / "characters" / f"char_{idx}_img_{img_idx}{suffix}"
-                if _download_optional_object(storage, UPLOADS_BUCKET, remote_path, local_img):
+                if _download_optional_object(
+                    storage, UPLOADS_BUCKET, safe_remote, local_img, owner_id=owner_id
+                ):
                     local_path_str = str(local_img)
                     if first_local_image is None:
                         first_local_image = local_path_str
@@ -454,13 +595,14 @@ def _build_run_spec(
                         )
                     )
         else:
-            img_remote = str(
-                ch.get("image_path") or ch.get("storage_path") or ch.get("path") or ""
-            ).strip()
+            img_remote = _extract_remote_path(ch, ("image_path", "storage_path", "path"))
             if img_remote:
-                suffix = Path(img_remote).suffix or ".png"
+                safe_remote = validate_owner_path(img_remote, owner_id, bucket=UPLOADS_BUCKET)
+                suffix = Path(safe_remote).suffix or ".png"
                 local_img = run_dir / "inputs" / "characters" / f"char_{idx}{suffix}"
-                if _download_optional_object(storage, UPLOADS_BUCKET, img_remote, local_img):
+                if _download_optional_object(
+                    storage, UPLOADS_BUCKET, safe_remote, local_img, owner_id=owner_id
+                ):
                     local_path_str = str(local_img)
                     if first_local_image is None:
                         first_local_image = local_path_str
@@ -558,17 +700,8 @@ class _WorkerStorageProxy:
         self.current_stage = "pipeline"
 
     def _check_cancelled(self) -> None:
-        if self._cancel_event.is_set():
+        if _is_cancelled(self._inner, self._job_id, self._run_id, self._cancel_event):
             raise _JobCancelledError("Job was cancelled by user.")
-        try:
-            job = self._inner.get_job(self._job_id)
-            if isinstance(job, dict) and job.get("status") == "cancelled":
-                self._cancel_event.set()
-                raise _JobCancelledError("Job was cancelled by user.")
-        except _JobCancelledError:
-            raise
-        except Exception:
-            pass
 
     def create_run(self, spec: Any, base_dir: Any = None) -> str:
         target = self._local if self._local is not None else self._inner
@@ -636,7 +769,17 @@ class _WorkerStorageProxy:
             )
 
         try:
-            self._inner.patch_run(self._run_id, {"stages": stages_snapshot})
+            patched = _safe_patch_run(
+                self._inner,
+                self._run_id,
+                {"stages": stages_snapshot},
+                exclude_statuses=("CANCELLED",),
+            )
+            if patched is None:
+                self._cancel_event.set()
+                raise _JobCancelledError("Job was cancelled by user.")
+        except _JobCancelledError:
+            raise
         except Exception:
             pass
 
@@ -660,12 +803,20 @@ def _start_heartbeat(
     def _loop() -> None:
         while not stop_event.wait(timeout=interval_s):
             try:
-                storage.update_job(job_id, {"heartbeat_at": _now_iso()})
+                updated = _safe_update_job(
+                    storage,
+                    job_id,
+                    {"heartbeat_at": _now_iso()},
+                    exclude_statuses=("cancelled",),
+                )
+                if updated is None:
+                    cancel_event.set()
+                    return
             except Exception:
                 pass
             try:
                 job = storage.get_job(job_id)
-                if isinstance(job, dict) and job.get("status") == "cancelled":
+                if isinstance(job, dict) and str(job.get("status") or "").lower() == "cancelled":
                     cancel_event.set()
                     return
             except Exception:
@@ -686,7 +837,9 @@ def _upload_work_archive(
     archive_file = workdir / "work.tar.gz"
     if not _build_work_archive(run_dir, archive_file):
         return None
-    remote_path = f"{owner_id}/{run_id}/work.tar.gz"
+    remote_path = validate_owner_path(
+        f"{owner_id}/{run_id}/work.tar.gz", owner_id, bucket=WORK_BUCKET
+    )
     storage.upload_object(
         WORK_BUCKET,
         remote_path,
@@ -842,10 +995,22 @@ def run_worker(
         if not owner_id or owner_id == "local":
             raise PermissionError("Run owner is missing or invalid for cloud execution.")
 
-        # Download prior work archive if present so interrupted/quota runs resume cleanly.
-        work_remote = str(
-            run_row.get("work_path") or f"{owner_id}/{run_id}/work.tar.gz"
-        ).strip()
+        job_owner = str(claimed_job.get("user_id") or "").strip()
+        if not job_owner or job_owner != owner_id:
+            raise PermissionError("Job owner does not match run owner.")
+
+        # Validate ALL remote paths BEFORE downloading anything.
+        raw_work_path = str(run_row.get("work_path") or "").strip()
+        work_remote = (
+            validate_owner_path(raw_work_path, owner_id, bucket=WORK_BUCKET)
+            if raw_work_path
+            else validate_owner_path(f"{owner_id}/{run_id}/work.tar.gz", owner_id, bucket=WORK_BUCKET)
+        )
+        raw_input_video = str(run_row.get("input_video_path") or "").strip()
+        if raw_input_video:
+            validate_owner_path(raw_input_video, owner_id, bucket=UPLOADS_BUCKET)
+        _validate_character_paths(_load_raw_characters(run_row, run_id, storage), owner_id)
+
         archive_dest = workdir / "downloaded_work.tar.gz"
         if _download_optional_object(storage, WORK_BUCKET, work_remote, archive_dest):
             _safe_extract_tar(archive_dest, run_dir)
@@ -870,7 +1035,7 @@ def run_worker(
                 json.dumps(existing_meta, indent=2), encoding="utf-8"
             )
 
-        if cancel_event.is_set():
+        if _is_cancelled(storage, job_id, run_id, cancel_event):
             raise _JobCancelledError("Job was cancelled by user.")
 
         if pipeline_module is None:
@@ -894,6 +1059,9 @@ def run_worker(
         now = _now_utc()
         now_iso = _now_iso(now)
 
+        if _is_cancelled(storage, job_id, run_id, cancel_event):
+            raise _JobCancelledError("Job was cancelled by user.")
+
         if final_status == "WAITING_FOR_QUOTA":
             current_stage = "upload"
             work_path = _upload_work_archive(storage, owner_id, run_id, run_dir, workdir)
@@ -913,8 +1081,12 @@ def run_worker(
                 run_patch["work_expires_at"] = _now_iso(
                     now + timedelta(days=WORK_RETENTION_DAYS)
                 )
-            storage.patch_run(run_id, run_patch)
-            storage.update_job(
+            patched = _safe_patch_run(storage, run_id, run_patch, exclude_statuses=("CANCELLED",))
+            if patched is None:
+                _log_status(job_id, "worker", "cancelled", stream=out_stream)
+                return 0
+            _safe_update_job(
+                storage,
                 job_id,
                 {
                     "status": "waiting_for_quota",
@@ -922,6 +1094,7 @@ def run_worker(
                     "finished_at": now_iso,
                     "heartbeat_at": now_iso,
                 },
+                exclude_statuses=("cancelled",),
             )
             _log_status(job_id, "worker", "waiting_for_quota", stream=out_stream)
             return 0
@@ -935,7 +1108,9 @@ def run_worker(
 
             if video_file and video_file.is_file():
                 video_sha256 = _sha256_file(video_file)
-                video_remote = f"{owner_id}/{run_id}/reel.mp4"
+                video_remote = validate_owner_path(
+                    f"{owner_id}/{run_id}/reel.mp4", owner_id, bucket=REELS_BUCKET
+                )
                 storage.upload_object(
                     REELS_BUCKET,
                     video_remote,
@@ -943,9 +1118,13 @@ def run_worker(
                     content_type="video/mp4",
                     upsert=True,
                 )
+                if _is_cancelled(storage, job_id, run_id, cancel_event):
+                    raise _JobCancelledError("Job was cancelled by user.")
                 thumb_file = _extract_thumbnail(video_file, workdir / "thumb.jpg")
                 if thumb_file and thumb_file.is_file():
-                    thumb_remote = f"{owner_id}/{run_id}/thumb.jpg"
+                    thumb_remote = validate_owner_path(
+                        f"{owner_id}/{run_id}/thumb.jpg", owner_id, bucket=REELS_BUCKET
+                    )
                     storage.upload_object(
                         REELS_BUCKET,
                         thumb_remote,
@@ -954,6 +1133,8 @@ def run_worker(
                         upsert=True,
                     )
 
+            if _is_cancelled(storage, job_id, run_id, cancel_event):
+                raise _JobCancelledError("Job was cancelled by user.")
             work_path = _upload_work_archive(storage, owner_id, run_id, run_dir, workdir)
             qc_report = _load_json_safe(run_dir / "qc" / "report.json") or {}
             if video_sha256:
@@ -975,8 +1156,12 @@ def run_worker(
                 "video_expires_at": _now_iso(now + timedelta(days=VIDEO_RETENTION_DAYS)),
                 **content_fields,
             }
-            storage.patch_run(run_id, run_patch)
-            storage.update_job(
+            patched = _safe_patch_run(storage, run_id, run_patch, exclude_statuses=("CANCELLED",))
+            if patched is None:
+                _log_status(job_id, "worker", "cancelled", stream=out_stream)
+                return 0
+            _safe_update_job(
+                storage,
                 job_id,
                 {
                     "status": "succeeded",
@@ -984,6 +1169,7 @@ def run_worker(
                     "finished_at": now_iso,
                     "heartbeat_at": now_iso,
                 },
+                exclude_statuses=("cancelled",),
             )
             _log_status(job_id, "worker", "ok", stream=out_stream)
             return 0
@@ -1007,8 +1193,12 @@ def run_worker(
             run_patch["work_expires_at"] = _now_iso(
                 now + timedelta(days=WORK_RETENTION_DAYS)
             )
-        storage.patch_run(run_id, run_patch)
-        storage.update_job(
+        patched = _safe_patch_run(storage, run_id, run_patch, exclude_statuses=("CANCELLED",))
+        if patched is None:
+            _log_status(job_id, "worker", "cancelled", stream=out_stream)
+            return 0
+        _safe_update_job(
+            storage,
             job_id,
             {
                 "status": "failed",
@@ -1016,6 +1206,7 @@ def run_worker(
                 "finished_at": now_iso,
                 "heartbeat_at": now_iso,
             },
+            exclude_statuses=("cancelled",),
         )
         _log_status(job_id, current_stage, "failed", stream=out_stream)
         return 1
@@ -1040,17 +1231,19 @@ def run_worker(
                 now + timedelta(days=WORK_RETENTION_DAYS)
             )
         try:
-            storage.patch_run(run_id, run_patch)
+            _safe_patch_run(storage, run_id, run_patch, exclude_statuses=("CANCELLED",))
         except Exception:
             pass
         try:
-            storage.update_job(
+            _safe_update_job(
+                storage,
                 job_id,
                 {
                     "status": "cancelled",
                     "finished_at": now_iso,
                     "heartbeat_at": now_iso,
                 },
+                exclude_statuses=("cancelled",),
             )
         except Exception:
             pass
@@ -1079,11 +1272,15 @@ def run_worker(
                 now + timedelta(days=WORK_RETENTION_DAYS)
             )
         try:
-            storage.patch_run(run_id, run_patch)
+            patched = _safe_patch_run(storage, run_id, run_patch, exclude_statuses=("CANCELLED",))
         except Exception:
-            pass
+            patched = None
+        if patched is None:
+            _log_status(job_id, "worker", "cancelled", stream=out_stream)
+            return 0
         try:
-            storage.update_job(
+            _safe_update_job(
+                storage,
                 job_id,
                 {
                     "status": "failed",
@@ -1091,6 +1288,7 @@ def run_worker(
                     "finished_at": now_iso,
                     "heartbeat_at": now_iso,
                 },
+                exclude_statuses=("cancelled",),
             )
         except Exception:
             pass

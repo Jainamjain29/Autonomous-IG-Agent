@@ -14,5 +14,9 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["netlify/functions/**/*.ts"]
+  "include": [
+    "netlify/functions/**/*.ts",
+    "src/test/db_rls.test.ts",
+    "src/test/functions.test.ts"
+  ]
 }

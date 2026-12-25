@@ -85,12 +85,23 @@ export function createRejectRunHandler(deps: RejectRunDeps = {}) {
         );
       }
 
-      const updatedRun = await admin.updateRun(run.id, userId, {
-        status: 'REJECTED',
-        rejected_reason: reason,
-        approval_hash: '',
-        approved_at: null,
-      });
+      const updatedRun = await admin.updateRunIfMatch(
+        run.id,
+        userId,
+        { status: run.status },
+        {
+          status: 'REJECTED',
+          rejected_reason: reason,
+          approval_hash: '',
+          approved_at: null,
+        },
+      );
+      if (!updatedRun) {
+        return errorResponse(
+          'This Reel changed while rejecting. Please refresh and try again.',
+          409,
+        );
+      }
 
       return jsonResponse({
         ok: true,

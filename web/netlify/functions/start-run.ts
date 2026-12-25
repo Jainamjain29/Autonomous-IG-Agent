@@ -13,6 +13,7 @@ import {
   type AgentSettingRow,
   type ApiKeyMetadata,
   createSupabaseAdmin,
+  isSafeUserPath,
   type RunRow,
   SupabaseAdminError,
   type SupabaseAdminClient,
@@ -135,6 +136,14 @@ export function createStartRunHandler(deps: StartRunDeps = {}) {
         return errorResponse('Only draft runs can be started.', 409);
       }
 
+      if (
+        typeof run.input_video_path === 'string' &&
+        run.input_video_path.length > 0 &&
+        !isSafeUserPath(run.input_video_path, userId)
+      ) {
+        return errorResponse('Invalid input video path.', 400);
+      }
+
       // 1. Clean up stale jobs first so stuck runs don't block the user forever
       await admin.markStaleJobs(STALE_JOB_MINUTES);
 
@@ -190,53 +199,83 @@ export function createStartRunHandler(deps: StartRunDeps = {}) {
         throw err;
       }
 
-      // 7. Update run to QUEUED with frozen character snapshot
-      const updatedRun = await admin.updateRun(run.id, userId, {
-        status: 'QUEUED',
-        character_snapshot: characterSnapshot,
-        error_message: '',
-      });
+      try {
+        // 7. Update run to QUEUED with frozen character snapshot
+        const updatedRun = await admin.updateRunIfMatch(
+          run.id,
+          userId,
+          { status: run.status },
+          {
+            status: 'QUEUED',
+            character_snapshot: characterSnapshot,
+            error_message: '',
+          },
+        );
+        if (!updatedRun) {
+          const conflictMsg =
+            'This Reel changed while starting. Please refresh and try again.';
+          try {
+            await admin.updateJob(job.id, {
+              status: 'failed',
+              error: conflictMsg,
+            });
+          } catch {
+            // Best-effort cleanup
+          }
+          return errorResponse(conflictMsg, 409);
+        }
 
-      // 8. Dispatch GitHub Actions worker passing ONLY job_id
-      const dispatch = await dispatchWorkflow(job.id, {
-        githubDispatchToken,
-        githubRepo: config.githubRepo,
-        githubWorkflowFile: config.githubWorkflowFile,
-        githubRef: config.githubRef,
-      });
+        // 8. Dispatch GitHub Actions worker passing ONLY job_id
+        const dispatch = await dispatchWorkflow(job.id, {
+          githubDispatchToken,
+          githubRepo: config.githubRepo,
+          githubWorkflowFile: config.githubWorkflowFile,
+          githubRef: config.githubRef,
+        });
 
-      if (!dispatch.ok) {
-        const failMsg = dispatch.error || 'Could not start the Reel worker.';
+        if (!dispatch.ok) {
+          const failMsg = dispatch.error || 'Could not start the Reel worker.';
+          try {
+            await admin.updateJob(job.id, {
+              status: 'failed',
+              error: failMsg,
+            });
+          } catch {
+            // Best-effort cleanup
+          }
+          try {
+            await admin.updateRun(run.id, userId, {
+              status: 'FAILED',
+              error_message: failMsg,
+            });
+          } catch {
+            // Best-effort cleanup
+          }
+          return errorResponse(failMsg, 502, { run_id: run.id, job_id: job.id });
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            run: updatedRun,
+            job,
+            run_id: run.id,
+            job_id: job.id,
+            status: 'QUEUED',
+          },
+          200,
+        );
+      } catch (err) {
         try {
           await admin.updateJob(job.id, {
             status: 'failed',
-            error: failMsg,
+            error: 'Could not start this Reel right now.',
           });
         } catch {
           // Best-effort cleanup
         }
-        try {
-          await admin.updateRun(run.id, userId, {
-            status: 'FAILED',
-            error_message: failMsg,
-          });
-        } catch {
-          // Best-effort cleanup
-        }
-        return errorResponse(failMsg, 502, { run_id: run.id, job_id: job.id });
+        throw err;
       }
-
-      return jsonResponse(
-        {
-          ok: true,
-          run: updatedRun,
-          job,
-          run_id: run.id,
-          job_id: job.id,
-          status: 'QUEUED',
-        },
-        200,
-      );
     } catch (err) {
       if (err instanceof SupabaseAdminError && err.code === '23505') {
         return errorResponse(

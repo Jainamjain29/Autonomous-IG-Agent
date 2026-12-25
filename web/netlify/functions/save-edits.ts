@@ -156,7 +156,18 @@ export function createSaveEditsHandler(deps: SaveEditsDeps = {}) {
         patch.approved_at = null;
       }
 
-      const updated = await admin.updateRun(run.id, userId, patch);
+      const updated = await admin.updateRunIfMatch(
+        run.id,
+        userId,
+        { status: run.status, updated_at: run.updated_at },
+        patch,
+      );
+      if (!updated) {
+        return errorResponse(
+          'This Reel changed while saving edits. Please refresh and try again.',
+          409,
+        );
+      }
 
       return jsonResponse({
         ok: true,

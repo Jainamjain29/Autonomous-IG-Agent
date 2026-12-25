@@ -11,12 +11,34 @@ grant all on table public.agent_settings to service_role;
 grant all on table public.runs to service_role;
 
 -- ---------------------------------------------------------------------------
--- 2. Fix enforce_run_update_rules() for service_role & server-managed fields
+-- 2. Path safety helper & run update rules
 -- ---------------------------------------------------------------------------
+
+create or replace function public.is_safe_user_path(
+  p_path text,
+  p_user_id uuid
+)
+returns boolean
+language sql
+immutable
+as $$
+  select case
+    when p_path is null or p_user_id is null then false
+    when p_path = '' or p_path <> trim(p_path) then false
+    when left(p_path, 1) = '/' then false
+    when p_path like '%..%'
+      or p_path like '%//%'
+      or position(chr(92) in p_path) > 0 then false
+    when p_path like p_user_id::text || '/%'
+      and length(p_path) > length(p_user_id::text) + 1 then true
+    else false
+  end;
+$$;
 
 create or replace function public.enforce_run_update_rules()
 returns trigger
 language plpgsql
+set search_path = public
 as $$
 declare
   v_is_service boolean;
@@ -56,8 +78,15 @@ begin
     or new.work_expires_at is distinct from old.work_expires_at
     or new.video_expires_at is distinct from old.video_expires_at
     or new.character_snapshot is distinct from old.character_snapshot
-    or new.rejected_reason is distinct from old.rejected_reason then
+    or new.rejected_reason is distinct from old.rejected_reason
+    or new.run_folder_id is distinct from old.run_folder_id then
     raise exception 'server-managed run fields cannot be changed';
+  end if;
+
+  if new.input_video_path <> ''
+    and not public.is_safe_user_path(new.input_video_path, new.user_id)
+  then
+    raise exception 'invalid input_video_path';
   end if;
 
   new.updated_at := now();
@@ -123,6 +152,64 @@ alter table public.runs
   add column if not exists character_snapshot jsonb
     not null default '[]'::jsonb,
   add column if not exists run_folder_id text not null default '';
+
+create or replace function public.enforce_run_insert_rules()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_is_service boolean;
+begin
+  v_is_service := (
+    coalesce(auth.jwt() ->> 'role', '') = 'service_role'
+    or current_user = 'service_role'
+  );
+
+  if v_is_service then
+    return new;
+  end if;
+
+  if new.status is distinct from 'DRAFT' then
+    raise exception 'new runs must start as DRAFT';
+  end if;
+
+  if new.approval_hash <> ''
+    or new.approved_at is not null
+    or new.qc_report is not null
+    or new.stages <> '{}'::jsonb
+    or new.video_path <> ''
+    or new.thumbnail_path <> ''
+    or new.work_path <> ''
+    or new.quota_reset_at is not null
+    or new.error_message <> ''
+    or new.finished_at is not null
+    or new.work_expires_at is not null
+    or new.video_expires_at is not null
+    or new.character_snapshot <> '[]'::jsonb
+    or new.rejected_reason <> ''
+    or new.run_folder_id <> ''
+    or new.title <> ''
+    or new.caption <> ''
+    or new.hashtags <> '{}'::text[]
+    or new.script_result <> '' then
+    raise exception 'server-managed run fields must be default on insert';
+  end if;
+
+  if new.input_video_path <> ''
+    and not public.is_safe_user_path(new.input_video_path, new.user_id)
+  then
+    raise exception 'invalid input_video_path';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_runs_insert_rules on public.runs;
+create trigger trg_runs_insert_rules
+  before insert on public.runs
+  for each row execute function public.enforce_run_insert_rules();
 
 -- ---------------------------------------------------------------------------
 -- 5. api_keys (ciphertext is service_role only)
@@ -253,6 +340,7 @@ begin
   from public.jobs j
   where j.status = 'queued'
     and j.attempts < j.max_attempts
+    and j.created_at >= now() - interval '15 minutes'
     and (p_job_id is null or j.id = p_job_id)
   order by j.created_at asc
   limit 1
@@ -280,8 +368,13 @@ revoke execute on function public.claim_job(uuid)
 grant execute on function public.claim_job(uuid)
   to service_role;
 
--- Security invoker so enforce_run_update_rules() sees current_user=service_role.
-create or replace function public.mark_stale_jobs(p_minutes int default 10)
+drop function if exists public.mark_stale_jobs(int);
+
+-- Security invoker so enforce_run_update_rules() sees service_role.
+create or replace function public.mark_stale_jobs(
+  p_minutes int default 10,
+  p_queued_minutes int default 15
+)
 returns int
 language plpgsql
 set search_path = public
@@ -296,12 +389,19 @@ begin
       finished_at = now(),
       updated_at = now(),
       error = case
-        when j.error = '' then 'Job stopped sending heartbeats.'
-        else j.error
+        when j.error <> '' then j.error
+        when j.status = 'queued' then 'Job stayed queued too long.'
+        else 'Job stopped sending heartbeats.'
       end
-    where j.status = 'running'
+    where (
+      j.status = 'running'
       and coalesce(j.heartbeat_at, j.started_at, j.updated_at)
         < now() - make_interval(mins => greatest(p_minutes, 1))
+    ) or (
+      j.status = 'queued'
+      and coalesce(j.created_at, j.updated_at)
+        < now() - make_interval(mins => greatest(p_queued_minutes, 1))
+    )
     returning j.run_id
   ),
   updated_runs as (
@@ -315,6 +415,7 @@ begin
       end,
       updated_at = now()
     where r.id in (select run_id from stale)
+      and r.status not in ('CANCELLED', 'APPROVED', 'PENDING_APPROVAL')
     returning r.id
   )
   select count(*)::int into v_count from stale;
@@ -323,9 +424,9 @@ begin
 end;
 $$;
 
-revoke execute on function public.mark_stale_jobs(int)
+revoke execute on function public.mark_stale_jobs(int, int)
   from public, anon, authenticated;
-grant execute on function public.mark_stale_jobs(int)
+grant execute on function public.mark_stale_jobs(int, int)
   to service_role;
 
 -- ---------------------------------------------------------------------------
@@ -467,6 +568,10 @@ begin
 
   if v_char_user is null or v_char_user is distinct from new.user_id then
     raise exception 'character belongs to another user';
+  end if;
+
+  if not public.is_safe_user_path(new.storage_path, new.user_id) then
+    raise exception 'invalid storage_path';
   end if;
 
   if tg_op = 'INSERT'

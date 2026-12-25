@@ -14,7 +14,7 @@ import argparse
 import os
 import sys
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Sequence, TextIO
+from typing import Any, Dict, List, Optional, Sequence, TextIO
 
 os.environ["IG_AGENT_DISABLE_DOTENV"] = "1"
 
@@ -26,6 +26,66 @@ ALL_BUCKETS = (UPLOADS_BUCKET, REELS_BUCKET, WORK_BUCKET)
 FREE_TIER_CAP_BYTES = 1_073_741_824  # 1 GB (1024 MiB)
 BYTES_PER_MB = 1_048_576.0
 WARN_USAGE_RATIO = 0.80
+
+_PATH_OWNER_ERROR = "Object path does not belong to the run owner."
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def validate_owner_path(
+    path: str,
+    owner_id: str,
+    bucket: Optional[str] = None,
+) -> str:
+    """Validate that a storage object path strictly belongs to `owner_id`.
+
+    If `bucket` is supplied and `path` starts with that exact single
+    `<bucket>/` prefix, it is stripped before validating `<owner_id>/...`.
+    Returns the validated relative object path starting with `<owner_id>/`.
+    Raises `PermissionError` on any violation.
+    """
+    if not isinstance(owner_id, str) or not owner_id:
+        raise PermissionError(_PATH_OWNER_ERROR)
+    if owner_id != owner_id.strip():
+        raise PermissionError(_PATH_OWNER_ERROR)
+    if owner_id == "local" or "/" in owner_id or "\\" in owner_id or ".." in owner_id:
+        raise PermissionError(_PATH_OWNER_ERROR)
+    if _has_control_chars(owner_id):
+        raise PermissionError(_PATH_OWNER_ERROR)
+
+    if not isinstance(path, str) or not path:
+        raise PermissionError(_PATH_OWNER_ERROR)
+    if path != path.strip() or not path.strip():
+        raise PermissionError(_PATH_OWNER_ERROR)
+    if _has_control_chars(path):
+        raise PermissionError(_PATH_OWNER_ERROR)
+    if path.startswith("/") or "\\" in path or "//" in path or ".." in path:
+        raise PermissionError(_PATH_OWNER_ERROR)
+
+    cleaned = path
+    if bucket is not None:
+        if not isinstance(bucket, str) or not bucket or bucket != bucket.strip():
+            raise PermissionError(_PATH_OWNER_ERROR)
+        if "/" in bucket or "\\" in bucket or ".." in bucket or _has_control_chars(bucket):
+            raise PermissionError(_PATH_OWNER_ERROR)
+        bucket_prefix = f"{bucket}/"
+        if cleaned.startswith(bucket_prefix):
+            cleaned = cleaned[len(bucket_prefix) :]
+
+    owner_prefix = f"{owner_id}/"
+    if not cleaned.startswith(owner_prefix):
+        raise PermissionError(_PATH_OWNER_ERROR)
+
+    remainder = cleaned[len(owner_prefix) :]
+    if not remainder:
+        raise PermissionError(_PATH_OWNER_ERROR)
+    segments = remainder.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise PermissionError(_PATH_OWNER_ERROR)
+
+    return cleaned
 
 
 def _strip_bucket_prefix(bucket: str, path: str) -> str:
@@ -108,13 +168,16 @@ def run_cleanup(
             continue
         if not _is_expired(run, "work_expires_at", cutoff):
             continue
-        work_path = str(run.get("work_path") or "").strip()
+        raw_work_path = run.get("work_path")
+        work_path = "" if raw_work_path is None else str(raw_work_path)
         run_id = str(run.get("id") or run.get("run_id") or "").strip()
-        if not work_path or not run_id:
+        owner_id = str(run.get("user_id") or "").strip()
+        if not work_path.strip() or not run_id:
             continue
         try:
+            safe_work_path = validate_owner_path(work_path, owner_id, bucket=WORK_BUCKET)
             if not dry_run:
-                storage.delete_object(WORK_BUCKET, _strip_bucket_prefix(WORK_BUCKET, work_path))
+                storage.delete_object(WORK_BUCKET, safe_work_path)
                 storage.patch_run(run_id, {"work_path": ""})
             work_deleted += 1
         except Exception:
@@ -127,31 +190,53 @@ def run_cleanup(
             continue
         if not _is_expired(run, "video_expires_at", cutoff):
             continue
-        video_path = str(run.get("video_path") or "").strip()
-        thumb_path = str(run.get("thumbnail_path") or "").strip()
+        raw_video_path = run.get("video_path")
+        raw_thumb_path = run.get("thumbnail_path")
+        video_path = "" if raw_video_path is None else str(raw_video_path)
+        thumb_path = "" if raw_thumb_path is None else str(raw_thumb_path)
+        has_video = bool(video_path.strip())
+        has_thumb = bool(thumb_path.strip())
         run_id = str(run.get("id") or run.get("run_id") or "").strip()
-        if not run_id or (not video_path and not thumb_path):
+        owner_id = str(run.get("user_id") or "").strip()
+        if not run_id or (not has_video and not has_thumb):
+            continue
+        pending_deletes: List[tuple[str, str]] = []
+        if has_video:
+            try:
+                safe_video_path = validate_owner_path(
+                    video_path, owner_id, bucket=REELS_BUCKET
+                )
+                pending_deletes.append(("video", safe_video_path))
+            except Exception:
+                errors += 1
+        if has_thumb:
+            try:
+                safe_thumb_path = validate_owner_path(
+                    thumb_path, owner_id, bucket=REELS_BUCKET
+                )
+                pending_deletes.append(("thumb", safe_thumb_path))
+            except Exception:
+                errors += 1
+        if not pending_deletes:
             continue
         patch: Dict[str, Any] = {}
-        try:
-            if video_path:
+        for kind, safe_path in pending_deletes:
+            try:
                 if not dry_run:
-                    storage.delete_object(
-                        REELS_BUCKET, _strip_bucket_prefix(REELS_BUCKET, video_path)
-                    )
-                patch["video_path"] = ""
-                videos_deleted += 1
-            if thumb_path:
-                if not dry_run:
-                    storage.delete_object(
-                        REELS_BUCKET, _strip_bucket_prefix(REELS_BUCKET, thumb_path)
-                    )
-                patch["thumbnail_path"] = ""
-                thumbs_deleted += 1
-            if patch and not dry_run:
+                    storage.delete_object(REELS_BUCKET, safe_path)
+                if kind == "video":
+                    patch["video_path"] = ""
+                    videos_deleted += 1
+                else:
+                    patch["thumbnail_path"] = ""
+                    thumbs_deleted += 1
+            except Exception:
+                errors += 1
+        if patch and not dry_run:
+            try:
                 storage.patch_run(run_id, patch)
-        except Exception:
-            errors += 1
+            except Exception:
+                errors += 1
 
     # 3. Bucket usage report vs 1 GB free-tier cap (counts and MB only!)
     bucket_bytes: Dict[str, int] = {}

@@ -629,8 +629,10 @@ class TestAICodeProvider(unittest.TestCase):
         mock_page.evaluate.side_effect = [True, None, None]
         mock_page.screenshot.return_value = b"\xff\xd8\xff\xe0fakejpeg"
 
+        mock_context = mock.MagicMock()
+        mock_context.new_page.return_value = mock_page
         mock_browser = mock.MagicMock()
-        mock_browser.new_page.return_value = mock_page
+        mock_browser.new_context.return_value = mock_context
 
         mock_pw = mock.MagicMock()
         mock_pw.chromium.launch.return_value = mock_browser

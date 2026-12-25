@@ -15,6 +15,8 @@ import {
 import {
   type AgentSettingRow,
   type ApiKeyRow,
+  createSupabaseAdmin,
+  isSafeUserPath,
   type JobRow,
   type RunRow,
   stripApiKeySecret,
@@ -194,6 +196,27 @@ function createMockAdmin(store: MockStore): SupabaseAdminClient & {
       };
       return { ...store.runs[idx] };
     },
+    async updateRunIfMatch(runId, userId, match, patch) {
+      const idx = store.runs.findIndex((r) => {
+        if (r.id !== runId || r.user_id !== userId) return false;
+        if (r.status !== match.status) return false;
+        if (
+          typeof match.updated_at === 'string' &&
+          match.updated_at.length > 0 &&
+          r.updated_at !== match.updated_at
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (idx < 0) return null;
+      store.runs[idx] = {
+        ...store.runs[idx],
+        ...patch,
+        updated_at: new Date().toISOString(),
+      };
+      return { ...store.runs[idx] };
+    },
     async listAgentSettings(userId) {
       return store.agentSettings.filter((s) => s.user_id === userId);
     },
@@ -252,13 +275,30 @@ function createMockAdmin(store: MockStore): SupabaseAdminClient & {
       }
       return count;
     },
-    async getCharacterSnapshotForRun(runId) {
-      return (
-        store.characterSnapshots[runId] ?? {
-          captured_at: '2026-12-24T00:00:00.000Z',
-          characters: [],
-        }
-      );
+    async getCharacterSnapshotForRun(runId, userId) {
+      const entries = store.characterSnapshots[runId];
+      if (!Array.isArray(entries)) return [];
+      return entries
+        .filter(
+          (c) =>
+            c.user_id === undefined || c.user_id === null || c.user_id === userId,
+        )
+        .map((c) => {
+          const rawImages = Array.isArray(c.images)
+            ? (c.images as Array<Record<string, unknown>>)
+            : [];
+          const safeImages = rawImages.filter((img) => {
+            if (
+              img.user_id !== undefined &&
+              img.user_id !== null &&
+              img.user_id !== userId
+            ) {
+              return false;
+            }
+            return isSafeUserPath(String(img.storage_path ?? ''), userId);
+          });
+          return { ...c, images: safeImages };
+        });
     },
   };
 }
@@ -611,7 +651,7 @@ describe('api-keys endpoint', () => {
     const handler = createApiKeysHandler({ env: {} });
     const res = await handler(jsonReq('https://studio.test/api-keys', 'GET'));
     expect(res.status).toBe(503);
-    const json = await res.json();
+    const json = (await res.json()) as { error: string; missing: string[] };
     expect(json.error).toBe('Server configuration missing');
     expect(json.missing).toEqual(['SUPABASE_SECRET_KEY', 'SETTINGS_MASTER_KEY']);
   });
@@ -771,7 +811,7 @@ describe('run lifecycle endpoints', () => {
       jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }),
     );
     expect(noKeyRes.status).toBe(400);
-    expect((await noKeyRes.json()).error).toMatch(/gemini/i);
+    expect(((await noKeyRes.json()) as { error: string }).error).toMatch(/gemini/i);
 
     // 1 active job -> 409
     const activeStore = baseStore({
@@ -843,7 +883,7 @@ describe('run lifecycle endpoints', () => {
       jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }),
     );
     expect(okRes.status).toBe(200);
-    const okJson = await okRes.json();
+    const okJson = (await okRes.json()) as { status: string; run: { status: string }; job: { id: string }; job_id: string };
     expect(okJson.status).toBe('QUEUED');
     expect(okJson.run.status).toBe('QUEUED');
     expect(okJson.job.id).toBe(okJson.job_id);
@@ -978,7 +1018,7 @@ describe('run lifecycle endpoints', () => {
       }),
     );
     expect(res.status).toBe(200);
-    const json = await res.json();
+    const json = (await res.json()) as { approval_revoked: boolean };
     expect(json.approval_revoked).toBe(true);
     expect(store.runs[0].status).toBe('PENDING_APPROVAL');
     expect(store.runs[0].approval_hash).toBe('');
@@ -1048,7 +1088,7 @@ describe('run lifecycle endpoints', () => {
       jsonReq('https://studio.test/approve-run', 'POST', { run_id: 'run-ok' }),
     );
     expect(okRes.status).toBe(200);
-    const json = await okRes.json();
+    const json = (await okRes.json()) as { approval_hash: string };
     const expectedHash = computeApprovalHash({
       video_path: 'user-a/run-ok/final.mp4',
       video_sha256: 'deadbeef',
@@ -1117,5 +1157,529 @@ describe('run lifecycle endpoints', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ interrupted_count: 2 });
     expect(admin.markStaleCalls).toEqual([10]);
+  });
+});
+
+describe('PROMPT 6B security & optimistic concurrency hardening', () => {
+  function baseStore(overrides: Partial<MockStore> = {}): MockStore {
+    return {
+      apiKeys: [
+        {
+          id: 'k1',
+          user_id: 'user-a',
+          provider: 'gemini',
+          agent: null,
+          ciphertext: 'enc',
+          last4: '1111',
+          base_url: '',
+          created_at: '2026-12-24T00:00:00.000Z',
+          updated_at: '2026-12-24T00:00:00.000Z',
+        },
+      ],
+      runs: [
+        {
+          id: 'run-1',
+          user_id: 'user-a',
+          mode: 'topic',
+          topic: 'AI trends',
+          platforms: ['instagram', 'youtube'],
+          video_engine: 'ai_code',
+          status: 'DRAFT',
+          updated_at: '2026-12-24T09:00:00.000Z',
+        },
+      ],
+      agentSettings: [],
+      jobs: [],
+      characterSnapshots: {},
+      staleCount: 0,
+      ...overrides,
+    };
+  }
+
+  it('isSafeUserPath enforces strict per-user prefix and rejects traversal/control chars', () => {
+    expect(isSafeUserPath('user-1/video.mp4', 'user-1')).toBe(true);
+    expect(isSafeUserPath('user-1/sub/img.png', 'user-1')).toBe(true);
+
+    expect(isSafeUserPath('', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1/video.mp4', '')).toBe(false);
+    expect(isSafeUserPath(' user-1/video.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1/video.mp4 ', 'user-1')).toBe(false);
+    expect(isSafeUserPath('/user-1/video.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1/../user-2/video.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1//video.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1\\video.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1/video\0.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-1/', 'user-1')).toBe(false);
+    expect(isSafeUserPath('user-10/video.mp4', 'user-1')).toBe(false);
+    expect(isSafeUserPath('other-user/video.mp4', 'user-1')).toBe(false);
+  });
+
+  it('createSupabaseAdmin.updateRunIfMatch sends status/updated_at filters and returns null on 0 rows', async () => {
+    const urls: string[] = [];
+    const fetchFn = vi.fn(async (url: string | URL | Request) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const admin = createSupabaseAdmin(
+      'https://example.supabase.co',
+      'secret',
+      fetchFn,
+    );
+    const res1 = await admin.updateRunIfMatch(
+      'run-1',
+      'user-a',
+      { status: 'PENDING_APPROVAL', updated_at: '2026-12-24T09:00:00+00:00' },
+      { status: 'APPROVED' },
+    );
+    expect(res1).toBeNull();
+    const u1 = new URL(urls[0]);
+    expect(u1.pathname).toBe('/rest/v1/runs');
+    expect(u1.searchParams.get('id')).toBe('eq.run-1');
+    expect(u1.searchParams.get('user_id')).toBe('eq.user-a');
+    expect(u1.searchParams.get('status')).toBe('eq.PENDING_APPROVAL');
+    expect(u1.searchParams.get('updated_at')).toBe('eq.2026-12-24T09:00:00+00:00');
+
+    const res2 = await admin.updateRunIfMatch(
+      'run-1',
+      'user-a',
+      { status: 'DRAFT' },
+      { status: 'QUEUED' },
+    );
+    expect(res2).toBeNull();
+    const u2 = new URL(urls[1]);
+    expect(u2.searchParams.get('status')).toBe('eq.DRAFT');
+    expect(u2.searchParams.has('updated_at')).toBe(false);
+  });
+
+  it('getCharacterSnapshotForRun filters by user_id in queries and JS and drops unsafe image paths', async () => {
+    const urls: string[] = [];
+    const fetchFn = vi.fn(async (url: string | URL | Request) => {
+      const s = String(url);
+      urls.push(s);
+      if (s.includes('/rest/v1/run_characters?')) {
+        return new Response(
+          JSON.stringify([
+            { run_id: 'run-1', user_id: 'user-a', character_id: 'char-a', sort_order: 1 },
+            { run_id: 'run-1', user_id: 'user-b', character_id: 'char-b', sort_order: 2 },
+            { run_id: 'run-1', character_id: 'char-legacy', sort_order: 3 },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (s.includes('/rest/v1/characters?')) {
+        return new Response(
+          JSON.stringify([
+            { id: 'char-a', user_id: 'user-a', name: 'Alice', description: 'Owner' },
+            { id: 'char-b', user_id: 'user-b', name: 'Bob', description: 'Foreign' },
+            { id: 'char-legacy', user_id: 'user-a', name: 'Legacy', description: 'OK' },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (s.includes('/rest/v1/character_images?')) {
+        return new Response(
+          JSON.stringify([
+            { id: 'img-ok', user_id: 'user-a', character_id: 'char-a', storage_path: 'user-a/chars/a.png', label: 'ok', sort_order: 1 },
+            { id: 'img-foreign-user', user_id: 'user-b', character_id: 'char-a', storage_path: 'user-a/chars/sneaky.png', label: 'bad', sort_order: 2 },
+            { id: 'img-foreign-path', user_id: 'user-a', character_id: 'char-a', storage_path: 'user-b/chars/b.png', label: 'bad', sort_order: 3 },
+            { id: 'img-traversal', user_id: 'user-a', character_id: 'char-a', storage_path: 'user-a/../user-b/x.png', label: 'bad', sort_order: 4 },
+            { id: 'img-abs', user_id: 'user-a', character_id: 'char-a', storage_path: '/etc/passwd', label: 'bad', sort_order: 5 },
+            { id: 'img-empty', user_id: 'user-a', character_id: 'char-a', storage_path: '', label: 'bad', sort_order: 6 },
+            { id: 'img-legacy-ok', character_id: 'char-legacy', storage_path: 'user-a/legacy/1.png', label: 'ok', sort_order: 1 },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const admin = createSupabaseAdmin(
+      'https://example.supabase.co',
+      'secret',
+      fetchFn,
+    );
+    const snapshot = await admin.getCharacterSnapshotForRun('run-1', 'user-a');
+
+    // Verify user_id query filters are present on all three tables
+    expect(new URL(urls[0]).searchParams.get('user_id')).toBe('eq.user-a');
+    expect(new URL(urls[1]).searchParams.get('user_id')).toBe('eq.user-a');
+    expect(new URL(urls[2]).searchParams.get('user_id')).toBe('eq.user-a');
+
+    // Foreign link char-b excluded; legacy link without user_id allowed for owned character
+    expect(snapshot.map((c) => c.id)).toEqual(['char-a', 'char-legacy']);
+    expect(snapshot[0].images).toEqual([
+      { id: 'img-ok', storage_path: 'user-a/chars/a.png', label: 'ok', sort_order: 1 },
+    ]);
+    expect(snapshot[1].images).toEqual([
+      { id: 'img-legacy-ok', storage_path: 'user-a/legacy/1.png', label: 'ok', sort_order: 1 },
+    ]);
+  });
+
+  it('start-run rejects cross-user or traversal input_video_path with 400 before inserting any job', async () => {
+    const badPaths = [
+      'other-user/video.mp4',
+      'user-a/../other/v.mp4',
+      '/abs.mp4',
+      'user-a//video.mp4',
+      'user-a\\video.mp4',
+      '   ',
+    ];
+    for (const badPath of badPaths) {
+      const store = baseStore({
+        runs: [
+          {
+            id: 'run-1',
+            user_id: 'user-a',
+            mode: 'video',
+            platforms: ['instagram'],
+            video_engine: 'ai_code',
+            status: 'DRAFT',
+            input_video_path: badPath,
+          },
+        ],
+      });
+      const dispatch = vi.fn(async () => ({ ok: true as const }));
+      const handler = createStartRunHandler({
+        env: makeEnv(),
+        authenticate: authedAs('user-a'),
+        createAdmin: () => createMockAdmin(store),
+        dispatchWorkflow: dispatch,
+      });
+      const res = await handler(
+        jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }),
+      );
+      expect(res.status, `expected 400 for ${JSON.stringify(badPath)}`).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('Invalid input video path.');
+      expect(store.jobs).toHaveLength(0);
+      expect(dispatch).not.toHaveBeenCalled();
+    }
+
+    // Valid user-scoped path succeeds
+    const okStore = baseStore({
+      runs: [
+        {
+          id: 'run-1',
+          user_id: 'user-a',
+          mode: 'video',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'DRAFT',
+          input_video_path: 'user-a/uploads/clip.mp4',
+        },
+      ],
+    });
+    const okHandler = createStartRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => createMockAdmin(okStore),
+      dispatchWorkflow: async () => ({ ok: true }),
+    });
+    const okRes = await okHandler(
+      jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }),
+    );
+    expect(okRes.status).toBe(200);
+    expect(okStore.jobs).toHaveLength(1);
+  });
+
+  it('approve-run returns 409 if run updated_at changes between getRun and updateRunIfMatch', async () => {
+    const store = baseStore({
+      runs: [
+        {
+          id: 'run-appr',
+          user_id: 'user-a',
+          mode: 'topic',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'PENDING_APPROVAL',
+          updated_at: '2026-12-24T09:00:00.000Z',
+          title: 'Original',
+          caption: 'Original caption',
+          hashtags: ['#a', '#b', '#c'],
+          qc_report: { passed: true, blockers: [], warnings: [], checks: [] },
+        },
+      ],
+    });
+    const baseAdmin = createMockAdmin(store);
+    const racingAdmin: SupabaseAdminClient = {
+      ...baseAdmin,
+      async updateRunIfMatch(runId, userId, match, patch) {
+        // Simulate concurrent edit updating updated_at before PATCH executes
+        store.runs[0].updated_at = '2026-12-24T09:00:05.000Z';
+        store.runs[0].caption = 'Edited concurrently';
+        return baseAdmin.updateRunIfMatch(runId, userId, match, patch);
+      },
+    };
+    const handler = createApproveRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => racingAdmin,
+    });
+    const res = await handler(
+      jsonReq('https://studio.test/approve-run', 'POST', { run_id: 'run-appr' }),
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(
+      'This Reel changed while approving. Please refresh and try again.',
+    );
+    expect(store.runs[0].status).toBe('PENDING_APPROVAL');
+    expect(store.runs[0].approval_hash).toBeUndefined();
+  });
+
+  it('save-edits returns 409 if run changes concurrently', async () => {
+    const store = baseStore({
+      runs: [
+        {
+          id: 'run-e',
+          user_id: 'user-a',
+          mode: 'topic',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'PENDING_APPROVAL',
+          updated_at: '2026-12-24T09:00:00.000Z',
+          title: 'Initial',
+        },
+      ],
+    });
+    const baseAdmin = createMockAdmin(store);
+    const racingAdmin: SupabaseAdminClient = {
+      ...baseAdmin,
+      async updateRunIfMatch(runId, userId, match, patch) {
+        store.runs[0].updated_at = '2026-12-24T09:00:01.000Z';
+        return baseAdmin.updateRunIfMatch(runId, userId, match, patch);
+      },
+    };
+    const handler = createSaveEditsHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => racingAdmin,
+    });
+    const res = await handler(
+      jsonReq('https://studio.test/save-edits', 'POST', {
+        run_id: 'run-e',
+        title: 'Stale edit',
+        caption: 'Stale caption',
+      }),
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(
+      'This Reel changed while saving edits. Please refresh and try again.',
+    );
+    expect(store.runs[0].title).toBe('Initial');
+  });
+
+  it('reject-run returns 409 if run status changes concurrently', async () => {
+    const store = baseStore({
+      runs: [
+        {
+          id: 'run-r',
+          user_id: 'user-a',
+          mode: 'topic',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'PENDING_APPROVAL',
+        },
+      ],
+    });
+    const baseAdmin = createMockAdmin(store);
+    const racingAdmin: SupabaseAdminClient = {
+      ...baseAdmin,
+      async updateRunIfMatch(runId, userId, match, patch) {
+        store.runs[0].status = 'CANCELLED';
+        return baseAdmin.updateRunIfMatch(runId, userId, match, patch);
+      },
+    };
+    const handler = createRejectRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => racingAdmin,
+    });
+    const res = await handler(
+      jsonReq('https://studio.test/reject-run', 'POST', {
+        run_id: 'run-r',
+        reason: 'Bad hook',
+      }),
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(
+      'This Reel changed while rejecting. Please refresh and try again.',
+    );
+    expect(store.runs[0].status).toBe('CANCELLED');
+  });
+
+  it('cancel-run updates run FIRST and does not cancel jobs if status changed concurrently', async () => {
+    const store = baseStore({
+      runs: [
+        {
+          id: 'run-c',
+          user_id: 'user-a',
+          mode: 'topic',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'RUNNING',
+        },
+      ],
+      jobs: [
+        {
+          id: 'job-c',
+          user_id: 'user-a',
+          run_id: 'run-c',
+          type: 'make_reel',
+          status: 'running',
+          created_at: new Date().toISOString(),
+        },
+      ],
+    });
+    const baseAdmin = createMockAdmin(store);
+    const cancelJobsSpy = vi.fn(baseAdmin.cancelActiveJobsForRun.bind(baseAdmin));
+    const racingAdmin: SupabaseAdminClient = {
+      ...baseAdmin,
+      cancelActiveJobsForRun: cancelJobsSpy,
+      async updateRunIfMatch(runId, userId, match, patch) {
+        store.runs[0].status = 'APPROVED';
+        return baseAdmin.updateRunIfMatch(runId, userId, match, patch);
+      },
+    };
+    const handler = createCancelRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => racingAdmin,
+    });
+    const res = await handler(
+      jsonReq('https://studio.test/cancel-run', 'POST', { run_id: 'run-c' }),
+    );
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(
+      'This Reel changed while cancelling. Please refresh and try again.',
+    );
+    expect(store.runs[0].status).toBe('APPROVED');
+    expect(store.jobs[0].status).toBe('running');
+    expect(cancelJobsSpy).not.toHaveBeenCalled();
+  });
+
+  it('start-run and resume-run mark inserted job failed on concurrent 409', async () => {
+    // start-run concurrent change
+    const sStore = baseStore();
+    const sBase = createMockAdmin(sStore);
+    const sDispatch = vi.fn(async () => ({ ok: true as const }));
+    const sAdmin: SupabaseAdminClient = {
+      ...sBase,
+      async updateRunIfMatch(runId, userId, match, patch) {
+        sStore.runs[0].status = 'CANCELLED';
+        return sBase.updateRunIfMatch(runId, userId, match, patch);
+      },
+    };
+    const sHandler = createStartRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => sAdmin,
+      dispatchWorkflow: sDispatch,
+    });
+    const sRes = await sHandler(
+      jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }),
+    );
+    expect(sRes.status).toBe(409);
+    expect(((await sRes.json()) as { error: string }).error).toBe(
+      'This Reel changed while starting. Please refresh and try again.',
+    );
+    expect(sStore.jobs).toHaveLength(1);
+    expect(sStore.jobs[0].status).toBe('failed');
+    expect(sDispatch).not.toHaveBeenCalled();
+
+    // resume-run concurrent change
+    const rStore = baseStore({
+      runs: [
+        {
+          id: 'run-f',
+          user_id: 'user-a',
+          mode: 'topic',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'FAILED',
+        },
+      ],
+    });
+    const rBase = createMockAdmin(rStore);
+    const rDispatch = vi.fn(async () => ({ ok: true as const }));
+    const rAdmin: SupabaseAdminClient = {
+      ...rBase,
+      async updateRunIfMatch(runId, userId, match, patch) {
+        rStore.runs[0].status = 'CANCELLED';
+        return rBase.updateRunIfMatch(runId, userId, match, patch);
+      },
+    };
+    const rHandler = createResumeRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => rAdmin,
+      dispatchWorkflow: rDispatch,
+    });
+    const rRes = await rHandler(
+      jsonReq('https://studio.test/resume-run', 'POST', { run_id: 'run-f' }),
+    );
+    expect(rRes.status).toBe(409);
+    expect(((await rRes.json()) as { error: string }).error).toBe(
+      'This Reel changed while resuming. Please refresh and try again.',
+    );
+    expect(rStore.jobs).toHaveLength(1);
+    expect(rStore.jobs[0].status).toBe('failed');
+    expect(rDispatch).not.toHaveBeenCalled();
+  });
+
+  it('start-run and resume-run mark inserted job failed if updateRunIfMatch or dispatchWorkflow throws', async () => {
+    // start-run: updateRunIfMatch throws
+    const s1 = baseStore();
+    const s1Base = createMockAdmin(s1);
+    const s1Admin: SupabaseAdminClient = {
+      ...s1Base,
+      async updateRunIfMatch() {
+        throw new Error('db connection reset');
+      },
+    };
+    const s1Res = await createStartRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => s1Admin,
+      dispatchWorkflow: async () => ({ ok: true }),
+    })(jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }));
+    expect(s1Res.status).toBe(500);
+    expect(s1.jobs[0].status).toBe('failed');
+
+    // start-run: dispatchWorkflow throws
+    const s2 = baseStore();
+    const s2Res = await createStartRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => createMockAdmin(s2),
+      dispatchWorkflow: async () => {
+        throw new Error('network boom');
+      },
+    })(jsonReq('https://studio.test/start-run', 'POST', { run_id: 'run-1' }));
+    expect(s2Res.status).toBe(500);
+    expect(s2.jobs[0].status).toBe('failed');
+
+    // resume-run: dispatchWorkflow throws
+    const r1 = baseStore({
+      runs: [
+        {
+          id: 'run-f',
+          user_id: 'user-a',
+          mode: 'topic',
+          platforms: ['instagram'],
+          video_engine: 'ai_code',
+          status: 'FAILED',
+        },
+      ],
+    });
+    const r1Res = await createResumeRunHandler({
+      env: makeEnv(),
+      authenticate: authedAs('user-a'),
+      createAdmin: () => createMockAdmin(r1),
+      dispatchWorkflow: async () => {
+        throw new Error('network boom');
+      },
+    })(jsonReq('https://studio.test/resume-run', 'POST', { run_id: 'run-f' }));
+    expect(r1Res.status).toBe(500);
+    expect(r1.jobs[0].status).toBe('failed');
   });
 });

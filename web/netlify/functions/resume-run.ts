@@ -179,50 +179,80 @@ export function createResumeRunHandler(deps: ResumeRunDeps = {}) {
         throw err;
       }
 
-      const updatedRun = await admin.updateRun(run.id, userId, {
-        status: 'QUEUED',
-        error_message: '',
-      });
+      try {
+        const updatedRun = await admin.updateRunIfMatch(
+          run.id,
+          userId,
+          { status: run.status },
+          {
+            status: 'QUEUED',
+            error_message: '',
+          },
+        );
+        if (!updatedRun) {
+          const conflictMsg =
+            'This Reel changed while resuming. Please refresh and try again.';
+          try {
+            await admin.updateJob(job.id, {
+              status: 'failed',
+              error: conflictMsg,
+            });
+          } catch {
+            // Best-effort cleanup
+          }
+          return errorResponse(conflictMsg, 409);
+        }
 
-      const dispatch = await dispatchWorkflow(job.id, {
-        githubDispatchToken,
-        githubRepo: config.githubRepo,
-        githubWorkflowFile: config.githubWorkflowFile,
-        githubRef: config.githubRef,
-      });
+        const dispatch = await dispatchWorkflow(job.id, {
+          githubDispatchToken,
+          githubRepo: config.githubRepo,
+          githubWorkflowFile: config.githubWorkflowFile,
+          githubRef: config.githubRef,
+        });
 
-      if (!dispatch.ok) {
-        const failMsg = dispatch.error || 'Could not resume the Reel worker.';
+        if (!dispatch.ok) {
+          const failMsg = dispatch.error || 'Could not resume the Reel worker.';
+          try {
+            await admin.updateJob(job.id, {
+              status: 'failed',
+              error: failMsg,
+            });
+          } catch {
+            // Best-effort cleanup
+          }
+          try {
+            await admin.updateRun(run.id, userId, {
+              status: 'FAILED',
+              error_message: failMsg,
+            });
+          } catch {
+            // Best-effort cleanup
+          }
+          return errorResponse(failMsg, 502, { run_id: run.id, job_id: job.id });
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            run: updatedRun,
+            job,
+            run_id: run.id,
+            job_id: job.id,
+            status: 'QUEUED',
+          },
+          200,
+        );
+      } catch (err) {
         try {
           await admin.updateJob(job.id, {
             status: 'failed',
-            error: failMsg,
+            error: 'Could not resume this Reel right now.',
           });
         } catch {
           // Best-effort cleanup
         }
-        try {
-          await admin.updateRun(run.id, userId, {
-            status: 'FAILED',
-            error_message: failMsg,
-          });
-        } catch {
-          // Best-effort cleanup
-        }
-        return errorResponse(failMsg, 502, { run_id: run.id, job_id: job.id });
+        throw err;
       }
-
-      return jsonResponse(
-        {
-          ok: true,
-          run: updatedRun,
-          job,
-          run_id: run.id,
-          job_id: job.id,
-          status: 'QUEUED',
-        },
-        200,
-      );
     } catch (err) {
       if (err instanceof SupabaseAdminError && err.code === '23505') {
         return errorResponse(
