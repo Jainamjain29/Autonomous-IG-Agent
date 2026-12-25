@@ -65,6 +65,22 @@ class FakeSupabaseStorage:
         if job_id in self.jobs:
             self.jobs[job_id].update(patch)
 
+    def update_job_if_not_status(
+        self,
+        job_id: str,
+        excluded_statuses: Any,
+        patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        cur = str(job.get("status") or "").lower()
+        if cur in {str(s).lower() for s in excluded_statuses}:
+            return None
+        self.job_updates.append((job_id, dict(patch)))
+        job.update(patch)
+        return dict(job)
+
     def get_run_by_id(self, run_id: str) -> Optional[Dict[str, Any]]:
         run = self.runs.get(run_id)
         return dict(run) if run is not None else None
@@ -73,6 +89,22 @@ class FakeSupabaseStorage:
         self.run_patches.append((run_id, dict(patch)))
         if run_id in self.runs:
             self.runs[run_id].update(patch)
+
+    def patch_run_if_not_status(
+        self,
+        run_id: str,
+        excluded_statuses: Any,
+        patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        run = self.runs.get(run_id)
+        if run is None:
+            return None
+        cur = str(run.get("status") or "").upper()
+        if cur in {str(s).upper() for s in excluded_statuses}:
+            return None
+        self.run_patches.append((run_id, dict(patch)))
+        run.update(patch)
+        return dict(run)
 
     def get_run_characters(self, run_id: str) -> List[Dict[str, Any]]:
         return [dict(c) for c in self.run_characters.get(run_id, [])]
@@ -1043,6 +1075,165 @@ class SecurityRegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(storage.runs["run-cancel-race"]["status"], "CANCELLED")
         self.assertEqual(storage.jobs["job-cancel-race"]["status"], "cancelled")
+
+    def test_worker_final_save_with_real_supabase_rest_storage_and_retries(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from urllib.parse import parse_qs, urlparse
+        from core.storage.supabase_rest import SupabaseRESTStorage
+
+        owner_id = "11111111-1111-4111-8111-111111111111"
+        run_id = "run-http-save"
+        job_id = "job-http-save"
+        state: Dict[str, Any] = {
+            "runs": {
+                run_id: {
+                    "id": run_id,
+                    "user_id": owner_id,
+                    "mode": "generate",
+                    "topic": "Save test",
+                    "status": "QUEUED",
+                    "platforms": ["instagram"],
+                    "video_engine": "placeholder",
+                    "voice": "en-IN-PrabhatNeural",
+                }
+            },
+            "jobs": {
+                job_id: {
+                    "id": job_id,
+                    "user_id": owner_id,
+                    "run_id": run_id,
+                    "type": "generate",
+                    "status": "running",
+                }
+            },
+            "patch_calls": [],
+            "fail_run_patch": False,
+        }
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send(self, code: int, body: Any) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                if self.path.startswith("/rest/v1/rpc/claim_job"):
+                    return self._send(200, [state["jobs"][job_id]])
+                if self.path.startswith("/storage/v1/object/"):
+                    return self._send(200, {"Key": self.path})
+                return self._send(200, [])
+
+            def do_PUT(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                return self._send(200, {"Key": self.path})
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                if parsed.path == "/rest/v1/runs":
+                    return self._send(200, [state["runs"][run_id]])
+                if parsed.path == "/rest/v1/jobs":
+                    return self._send(200, [state["jobs"][job_id]])
+                if parsed.path.startswith("/rest/v1/"):
+                    return self._send(200, [])
+                return self._send(404, {"error": "not found"})
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+                state["patch_calls"].append((parsed.path, qs, body))
+                if parsed.path == "/rest/v1/runs":
+                    if state["fail_run_patch"]:
+                        return self._send(500, {"error": "db down"})
+                    not_in = (qs.get("status") or [""])[0]
+                    cur = str(state["runs"][run_id]["status"])
+                    if not_in.startswith("not.in.(") and cur in not_in[8:-1].split(","):
+                        return self._send(200, [])
+                    state["runs"][run_id].update(body)
+                    return self._send(200, [state["runs"][run_id]])
+                if parsed.path == "/rest/v1/jobs":
+                    not_in = (qs.get("status") or [""])[0]
+                    cur = str(state["jobs"][job_id]["status"])
+                    if not_in.startswith("not.in.(") and cur in not_in[8:-1].split(","):
+                        return self._send(200, [])
+                    state["jobs"][job_id].update(body)
+                    return self._send(200, [state["jobs"][job_id]])
+                return self._send(200, [])
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            storage = SupabaseRESTStorage(f"http://127.0.0.1:{port}", "fake-service-key")
+            mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"0" * 64
+
+            def _fake_exec(rid: str, base_dir: Path, user_id: str) -> str:
+                run_dir = Path(base_dir) / rid
+                (run_dir / "sync_merge").mkdir(parents=True, exist_ok=True)
+                (run_dir / "sync_merge" / "final.mp4").write_bytes(mp4_bytes)
+                (run_dir / "sync_merge" / "output.json").write_text(
+                    json.dumps({"video_path": "sync_merge/final.mp4"}), encoding="utf-8"
+                )
+                (run_dir / "qc").mkdir(parents=True, exist_ok=True)
+                (run_dir / "qc" / "report.json").write_text(json.dumps({"passed": True}), encoding="utf-8")
+                (run_dir / "run.json").write_text(
+                    json.dumps({"run_id": rid, "user_id": user_id, "status": "PENDING_APPROVAL", "stages": {}}),
+                    encoding="utf-8",
+                )
+                return rid
+
+            buf = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = worker.run_worker(
+                    job_id,
+                    storage=storage,
+                    pipeline_module=types.SimpleNamespace(execute_run=_fake_exec, resume_run=_fake_exec),
+                    temp_root=tmp,
+                    heartbeat_interval_s=60.0,
+                    log_stream=buf,
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(state["runs"][run_id]["status"], "PENDING_APPROVAL")
+            self.assertEqual(state["jobs"][job_id]["status"], "succeeded")
+            self.assertIn("ok", buf.getvalue())
+
+            # Now simulate persistent 500 on final run save -> retries 3 times, logs failed, exits 1 (never cancelled)
+            state["patch_calls"].clear()
+            state["fail_run_patch"] = True
+            state["runs"][run_id]["status"] = "QUEUED"
+            state["jobs"][job_id]["status"] = "running"
+            buf2 = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp:
+                rc2 = worker.run_worker(
+                    job_id,
+                    storage=storage,
+                    pipeline_module=types.SimpleNamespace(execute_run=_fake_exec, resume_run=_fake_exec),
+                    temp_root=tmp,
+                    heartbeat_interval_s=60.0,
+                    log_stream=buf2,
+                )
+            self.assertEqual(rc2, 1, buf2.getvalue())
+            self.assertIn("failed", buf2.getvalue())
+            self.assertNotIn("cancelled", buf2.getvalue())
+            run_patches = [c for c in state["patch_calls"] if c[0] == "/rest/v1/runs"]
+            self.assertGreaterEqual(len(run_patches), 6)  # 3 retries on PENDING_APPROVAL + 3 retries on FAILED
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

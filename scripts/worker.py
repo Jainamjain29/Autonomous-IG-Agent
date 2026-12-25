@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, TextIO, Tuple
@@ -360,25 +361,40 @@ def _safe_patch_run(
     run_id: str,
     patch: Dict[str, Any],
     exclude_statuses: Sequence[str] = ("CANCELLED",),
+    *,
+    retries: int = 3,
 ) -> Optional[Dict[str, Any]]:
     """Patch a run unless its current status is in `exclude_statuses`.
 
     Uses `storage.patch_run_if_not_status` when available for atomic
     conditional updates; otherwise falls back to a status check before
-    calling `storage.patch_run`. Returns `None` if skipped due to status.
+    calling `storage.patch_run`. Retries failed saves up to `retries` times.
+    Returns `None` only if skipped due to status.
     """
-    excluded = {str(s).upper() for s in exclude_statuses}
+    excluded_tuple = tuple(exclude_statuses)
+    excluded = {str(s).upper() for s in excluded_tuple}
     conditional = getattr(storage, "patch_run_if_not_status", None)
-    if callable(conditional):
-        return conditional(run_id, patch, exclude_statuses=tuple(exclude_statuses))
-
-    current = storage.get_run_by_id(run_id)
-    if isinstance(current, dict) and str(current.get("status") or "").upper() in excluded:
-        return None
-    result = storage.patch_run(run_id, patch)
-    if isinstance(result, dict):
-        return result
-    return {} if result is None else result
+    last_exc: Optional[Exception] = None
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        try:
+            if callable(conditional):
+                return conditional(run_id, excluded_tuple, patch)
+            current = storage.get_run_by_id(run_id)
+            if isinstance(current, dict) and str(current.get("status") or "").upper() in excluded:
+                return None
+            result = storage.patch_run(run_id, patch)
+            if isinstance(result, dict):
+                return result
+            return {} if result is None else result
+        except TypeError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.1 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _safe_update_job(
@@ -386,25 +402,40 @@ def _safe_update_job(
     job_id: str,
     patch: Dict[str, Any],
     exclude_statuses: Sequence[str] = ("cancelled",),
+    *,
+    retries: int = 3,
 ) -> Optional[Dict[str, Any]]:
     """Update a job unless its current status is in `exclude_statuses`.
 
     Uses `storage.update_job_if_not_status` when available for atomic
     conditional updates; otherwise falls back to a status check before
-    calling `storage.update_job`. Returns `None` if skipped due to status.
+    calling `storage.update_job`. Retries failed saves up to `retries` times.
+    Returns `None` only if skipped due to status.
     """
-    excluded = {str(s).lower() for s in exclude_statuses}
+    excluded_tuple = tuple(exclude_statuses)
+    excluded = {str(s).lower() for s in excluded_tuple}
     conditional = getattr(storage, "update_job_if_not_status", None)
-    if callable(conditional):
-        return conditional(job_id, patch, exclude_statuses=tuple(exclude_statuses))
-
-    current = storage.get_job(job_id)
-    if isinstance(current, dict) and str(current.get("status") or "").lower() in excluded:
-        return None
-    result = storage.update_job(job_id, patch)
-    if isinstance(result, dict):
-        return result
-    return {} if result is None else result
+    last_exc: Optional[Exception] = None
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        try:
+            if callable(conditional):
+                return conditional(job_id, excluded_tuple, patch)
+            current = storage.get_job(job_id)
+            if isinstance(current, dict) and str(current.get("status") or "").lower() in excluded:
+                return None
+            result = storage.update_job(job_id, patch)
+            if isinstance(result, dict):
+                return result
+            return {} if result is None else result
+        except TypeError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.1 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _is_cancelled(
@@ -1274,7 +1305,22 @@ def run_worker(
         try:
             patched = _safe_patch_run(storage, run_id, run_patch, exclude_statuses=("CANCELLED",))
         except Exception:
-            patched = None
+            try:
+                _safe_update_job(
+                    storage,
+                    job_id,
+                    {
+                        "status": "failed",
+                        "error": plain_err,
+                        "finished_at": now_iso,
+                        "heartbeat_at": now_iso,
+                    },
+                    exclude_statuses=("cancelled",),
+                )
+            except Exception:
+                pass
+            _log_status(job_id, current_stage, "failed", stream=out_stream)
+            return 1
         if patched is None:
             _log_status(job_id, "worker", "cancelled", stream=out_stream)
             return 0
