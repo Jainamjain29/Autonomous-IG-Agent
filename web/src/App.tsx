@@ -31,6 +31,9 @@ const AiSettingsPage = lazy(() =>
 const AccountsPage = lazy(() =>
   import('./pages/AccountsPage').then((m) => ({ default: m.AccountsPage })),
 );
+const InsightsPage = lazy(() =>
+  import('./pages/InsightsPage').then((m) => ({ default: m.InsightsPage })),
+);
 
 function RouteFallback() {
   return (
@@ -106,6 +109,16 @@ export function AppRoutes() {
             <ProtectedRoute>
               <AppShell>
                 <AccountsPage />
+              </AppShell>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/insights"
+          element={
+            <ProtectedRoute>
+              <AppShell>
+                <InsightsPage />
               </AppShell>
             </ProtectedRoute>
           }

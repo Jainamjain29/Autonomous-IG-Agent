@@ -19,6 +19,7 @@ import {
 const NAV_ITEMS = [
   { to: '/', label: 'Home', shortLabel: 'Home', end: true, Icon: IconHome },
   { to: '/create', label: 'Create', shortLabel: 'Create', end: false, Icon: IconPlus },
+  { to: '/insights', label: 'Insights', shortLabel: 'Stats', end: false, Icon: IconPlayBrand },
   { to: '/characters', label: 'Characters', shortLabel: 'Cast', end: false, Icon: IconUsers },
   { to: '/settings', label: 'AI Settings', shortLabel: 'AI', end: false, Icon: IconSliders },
   { to: '/accounts', label: 'Accounts', shortLabel: 'Links', end: false, Icon: IconLink },

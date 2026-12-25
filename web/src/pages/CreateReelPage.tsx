@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { createDraftRun, listAgentSettings } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { formatDataError } from '../lib/authErrors';
@@ -20,6 +20,8 @@ import { ErrorBanner, InfoBanner, WarnBanner } from '../components/StateBlocks';
 export function CreateReelPage() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const initialTopic = searchParams.get('topic') ?? '';
 
   const [workerConfig, setWorkerConfig] = useState<WorkerConfig | null>(null);
   const [keys, setKeys] = useState<ApiKeyMeta[] | null>(null);
@@ -190,6 +192,7 @@ export function CreateReelPage() {
         <div className="card stack">
           <ReelForm
             userId={user.id}
+            initial={initialTopic ? { topic: initialTopic } : undefined}
             submitLabel="Start Reel"
             submittingLabel="Starting Reel…"
             secondarySubmitLabel="Save as Draft"
