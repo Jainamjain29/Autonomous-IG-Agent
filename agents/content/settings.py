@@ -9,8 +9,14 @@ TARGET_LENGTH_MIN_S: float = 30.0
 TARGET_LENGTH_MAX_S: float = 60.0
 TARGET_LENGTH_DEFAULT_S: float = 45.0
 
+# Accepted limits: the AI aims for the target above, but a plan is only rejected outside these.
+ACCEPT_LENGTH_MIN_S: float = 15.0
+ACCEPT_LENGTH_MAX_S: float = 80.0
+
 SCENE_COUNT_MIN: int = 4
 SCENE_COUNT_MAX: int = 8
+ACCEPT_SCENE_COUNT_MIN: int = 3
+ACCEPT_SCENE_COUNT_MAX: int = 10
 
 SCENE_DURATION_MIN_S: float = 3.0
 SCENE_DURATION_MAX_S: float = 8.0

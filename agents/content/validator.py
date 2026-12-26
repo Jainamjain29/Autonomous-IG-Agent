@@ -6,19 +6,20 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from agents.content.settings import (
+    ACCEPT_LENGTH_MAX_S,
+    ACCEPT_LENGTH_MIN_S,
+    ACCEPT_SCENE_COUNT_MAX,
+    ACCEPT_SCENE_COUNT_MIN,
     BRAND_HANDLE,
     BRAND_NAME,
     IG_CAPTION_MAX_CHARS,
     IG_MAX_HASHTAGS,
     MAX_WORDS_PER_SCENE,
     SCENE_COUNT_MAX,
-    SCENE_COUNT_MIN,
     SCENE_DURATION_MAX_S,
     SCENE_DURATION_MIN_S,
     SPEECH_BUFFER_S,
     SPEECH_WORDS_PER_SECOND,
-    TARGET_LENGTH_MAX_S,
-    TARGET_LENGTH_MIN_S,
     VISUAL_PROMPT_STYLE_SUFFIX,
     YT_DESCRIPTION_MAX_CHARS,
     YT_TITLE_MAX_CHARS,
@@ -141,6 +142,94 @@ def split_long_script_scenes(scenes: List[Dict[str, Any]]) -> List[Dict[str, Any
     for idx, sc in enumerate(new_scenes, start=1):
         sc["id"] = idx
     return new_scenes
+
+
+def script_too_long_message(scenes: List[Any]) -> str:
+    """Plain message telling the user how much to cut."""
+    words = sum(len(str(s.get("narration", "")).split()) for s in scenes if isinstance(s, dict))
+    return (
+        f"Your script is too long for one Reel ({words} words). "
+        f"Shorten it to about 100 words, or choose Topic and let the AI write it."
+    )
+
+
+def merge_short_scenes(
+    scenes: List[Dict[str, Any]], max_count: int = SCENE_COUNT_MAX
+) -> List[Dict[str, Any]]:
+    """Join the shortest neighbouring scenes until max_count is reached. Never changes words."""
+    result = [dict(s) for s in scenes]
+    while len(result) > max_count:
+        best = None
+        for i in range(len(result) - 1):
+            joined = f"{result[i].get('narration', '')} {result[i + 1].get('narration', '')}".strip()
+            if narration_needs_more_than_8s(joined):
+                continue
+            words = len(joined.split())
+            if best is None or words < best[0]:
+                best = (words, i, joined)
+        if best is None:
+            break
+        _, i, joined = best
+        first, second = result[i], result.pop(i + 1)
+        first["narration"] = joined
+        extra = second.get("characters")
+        if isinstance(extra, list) and extra:
+            current = first.get("characters")
+            current = list(current) if isinstance(current, list) else []
+            known = {c.get("id") for c in current if isinstance(c, dict)}
+            current += [c for c in extra if isinstance(c, dict) and c.get("id") not in known]
+            first["characters"] = current
+    return result
+
+
+def shorten_at_word(text: str, limit: int) -> str:
+    """Trim to limit characters without cutting a word."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut or text[:limit]
+
+
+def break_long_first_line(text: str, limit: int = IG_HOOK_MAX_CHARS) -> str:
+    """Move the end of a long first caption line to a new line. No text is lost."""
+    first, sep, rest = text.strip().partition("\n")
+    if len(first.strip()) <= limit:
+        return text
+    head = shorten_at_word(first, limit)
+    tail = first.strip()[len(head):].strip()
+    return f"{head}\n{tail}{sep}{rest}"
+
+
+def autofix_plan(plan: Any, mode: str) -> Any:
+    """Fix harmless problems in code, so they never use an AI retry or fail the Reel."""
+    if not isinstance(plan, dict):
+        return plan
+    if isinstance(plan.get("caption"), str):
+        plan["caption"] = break_long_first_line(plan["caption"])
+    platform_text = plan.get("platform_text")
+    if isinstance(platform_text, dict):
+        ig, yt = platform_text.get("instagram"), platform_text.get("youtube")
+        if isinstance(ig, dict) and isinstance(ig.get("caption"), str):
+            ig["caption"] = break_long_first_line(ig["caption"])
+        if isinstance(yt, dict):
+            if isinstance(yt.get("title"), str):
+                yt["title"] = shorten_at_word(yt["title"], YT_TITLE_MAX_CHARS)
+            if isinstance(yt.get("description"), str):
+                yt["description"] = shorten_at_word(yt["description"], YT_DESCRIPTION_MAX_CHARS)
+
+    scenes = plan.get("scenes")
+    if mode == "video" or not isinstance(scenes, list) or not scenes:
+        return plan
+    if not all(isinstance(s, dict) and isinstance(s.get("narration"), str) for s in scenes):
+        return plan
+    scenes = merge_short_scenes(split_long_script_scenes(scenes))
+    for idx, scene in enumerate(scenes, start=1):
+        scene["id"] = idx
+        scene["duration_hint_s"] = compute_scene_duration(scene["narration"])
+    plan["scenes"] = scenes
+    plan["hook"] = scenes[0]["narration"].strip()
+    return plan
 
 
 def extract_and_strip_hashtags(text: str) -> Tuple[str, List[str]]:
@@ -489,9 +578,9 @@ def validate_plan(
 
         # In generate / character modes: check scene count and if narration needs > 8s
         if mode in ("generate", "character"):
-            if not (SCENE_COUNT_MIN <= scene_count <= SCENE_COUNT_MAX):
+            if not (ACCEPT_SCENE_COUNT_MIN <= scene_count <= ACCEPT_SCENE_COUNT_MAX):
                 errors.append(
-                    f"Scene count ({scene_count}) outside allowed range [{SCENE_COUNT_MIN}, {SCENE_COUNT_MAX}]"
+                    f"Scene count ({scene_count}) outside allowed range [{ACCEPT_SCENE_COUNT_MIN}, {ACCEPT_SCENE_COUNT_MAX}]"
                 )
             for idx, scene in enumerate(scenes, start=1):
                 if not isinstance(scene, dict):
@@ -507,11 +596,8 @@ def validate_plan(
                     )
 
         elif mode == "script":
-            # Script mode: max 8 scenes still applies; if longer than 8 scenes * 8s, fail with clear error
-            if scene_count > SCENE_COUNT_MAX:
-                errors.append(
-                    f"Script requires {scene_count} scenes, exceeding the maximum allowed limit of {SCENE_COUNT_MAX} scenes."
-                )
+            if scene_count > ACCEPT_SCENE_COUNT_MAX:
+                errors.append(script_too_long_message(scenes))
             elif scene_count < 1:
                 errors.append("Mode 'script' requires at least 1 scene.")
 
@@ -535,21 +621,16 @@ def validate_plan(
                     )
                 total_duration += float(duration)
 
-        # Total duration check: 30–60s applies to generate and character only!
+        # Total duration: 30-60s is the target; only reject clearly unusable lengths.
         if mode in ("generate", "character"):
-            if SCENE_COUNT_MIN <= scene_count <= SCENE_COUNT_MAX:
-                if not (TARGET_LENGTH_MIN_S <= total_duration <= TARGET_LENGTH_MAX_S):
-                    errors.append(
-                        f"Total duration sum ({total_duration:.1f}s) outside allowed target bounds "
-                        f"[{TARGET_LENGTH_MIN_S}s, {TARGET_LENGTH_MAX_S}s]"
-                    )
-        elif mode == "script":
-            # Script mode: no minimum duration; total follows script (capped at 8 scenes * 8s = 64s)
-            max_script_duration = SCENE_COUNT_MAX * SCENE_DURATION_MAX_S
-            if total_duration > max_script_duration:
+            if not (ACCEPT_LENGTH_MIN_S <= total_duration <= ACCEPT_LENGTH_MAX_S):
                 errors.append(
-                    f"Total duration ({total_duration:.1f}s) exceeds maximum allowed script duration ({max_script_duration}s)."
+                    f"Total duration sum ({total_duration:.1f}s) outside allowed bounds "
+                    f"[{ACCEPT_LENGTH_MIN_S}s, {ACCEPT_LENGTH_MAX_S}s]"
                 )
+        elif mode == "script":
+            if scene_count <= ACCEPT_SCENE_COUNT_MAX and total_duration > ACCEPT_LENGTH_MAX_S:
+                errors.append(script_too_long_message(scenes))
 
         # Hook validation: first scene's spoken line
         if scenes and isinstance(scenes[0], dict):

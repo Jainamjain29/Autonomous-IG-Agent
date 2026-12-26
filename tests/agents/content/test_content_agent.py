@@ -406,8 +406,8 @@ class TestContentAgent(unittest.TestCase):
             self.assertEqual(s["duration_hint_s"], expected_dur)
             self.assertNotEqual(s["duration_hint_s"], 15.0)
 
-    # 10. Timing: 25-word scene triggers repair in generate mode
-    def test_25_word_scene_triggers_repair_in_generate_mode(self):
+    # 10. Timing: 25-word scene is split by code in generate mode
+    def test_25_word_scene_is_split_without_ai_retry(self):
         fake = FakeLLM.get_instance()
         bad_plan = _make_valid_plan()
         long_narration = "This is a ridiculously long scene narration containing exactly twenty five individual words designed specifically to exceed the maximum allowed eight second speech threshold for content generation."
@@ -435,7 +435,7 @@ class TestContentAgent(unittest.TestCase):
         result = agent.run(task)
 
         self.assertEqual(result.status, "ok")
-        self.assertEqual(calls, 2)
+        self.assertEqual(calls, 1)
 
     # 11. Timing: 25-word scene in script mode is automatically split by code at boundary
     def test_25_word_scene_in_script_mode_splits_automatically(self):
@@ -817,8 +817,8 @@ class TestContentAgent(unittest.TestCase):
         errors = validate_plan(plan, mode="generate")
         self.assertEqual(errors, [])
 
-    # 27. ContentAgent triggers exactly one repair call when hook > 125 chars and succeeds
-    def test_hook_over_125_triggers_exactly_one_repair_and_succeeds(self):
+    # 27. A caption hook over 125 chars is moved to a second line by code
+    def test_hook_over_125_is_fixed_without_ai_retry(self):
         fake = FakeLLM.get_instance()
         bad_plan = _make_valid_plan()
         long_hook = "This opening Instagram caption hook is way too long and rambles on far past the maximum allowed limit of one hundred twenty five characters."
@@ -852,16 +852,13 @@ class TestContentAgent(unittest.TestCase):
         result = agent.run(task)
 
         self.assertEqual(result.status, "ok")
-        self.assertEqual(calls, 2)
-        repair_user_msg = captured_messages[1][-1]["content"]
-        self.assertIn("125", repair_user_msg)
-        self.assertIn(str(len(long_hook)), repair_user_msg)
+        self.assertEqual(calls, 1)
 
         with open(run_dir / "content" / "plan.json", "r", encoding="utf-8") as f:
             saved = json.load(f)
         ig_first_line = saved["platform_text"]["instagram"]["caption"].split("\n", 1)[0].strip()
         self.assertLessEqual(len(ig_first_line), 125)
-        self.assertEqual(ig_first_line, short_hook)
+        self.assertTrue(long_hook.startswith(ig_first_line))
 
     # 28. Script mode combines mismatch and hook length error in single repair prompt
     def test_script_mode_mismatch_and_hook_error_both_in_repair_prompt(self):
@@ -903,8 +900,6 @@ class TestContentAgent(unittest.TestCase):
         self.assertEqual(calls, 2)
         repair_user_msg = captured_messages[1][-1]["content"]
         self.assertIn("Script mismatch", repair_user_msg)
-        self.assertIn("125", repair_user_msg)
-        self.assertIn("135", repair_user_msg)
 
     # 29. Prompt builders mention 125-char caption hook and natural spoken narration with no filler
     def test_prompt_builders_include_hook_limit_and_spoken_narration(self):

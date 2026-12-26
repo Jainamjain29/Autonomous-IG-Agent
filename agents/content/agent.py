@@ -25,10 +25,9 @@ from agents.content.prompts import (
 from agents.content.schemas import PLAN_JSON_SCHEMA
 from agents.content.settings import ALLOWED_MODES, DEFAULT_BRAND_VOICE, DEFAULT_LANGUAGE
 from agents.content.validator import (
-    compute_scene_duration,
+    autofix_plan,
     ensure_character_in_visual_prompts,
     sanitize_and_finalize_plan,
-    split_long_script_scenes,
     validate_plan,
 )
 
@@ -195,17 +194,8 @@ class ContentAgent(BaseAgent):
             except Exception:
                 plan_data = None
 
-        # In script mode: code splits any scene whose narration needs > 8s at sentence/clause boundary
-        if mode == "script" and isinstance(plan_data, dict) and isinstance(plan_data.get("scenes"), list):
-            plan_data["scenes"] = split_long_script_scenes(plan_data["scenes"])
-            if plan_data["scenes"]:
-                plan_data["hook"] = plan_data["scenes"][0].get("narration", plan_data.get("hook", ""))
-
-        # Code computes duration_hint_s for all scenes from word count (ignoring model's numbers)
-        if isinstance(plan_data, dict) and isinstance(plan_data.get("scenes"), list):
-            for s in plan_data["scenes"]:
-                if isinstance(s, dict):
-                    s["duration_hint_s"] = compute_scene_duration(s.get("narration", ""))
+        # Code fixes scene length, count, ids, durations, hook and text limits before validation
+        plan_data = autofix_plan(plan_data, mode)
 
         # Guarantee legacy single-character description in every visual_prompt before validation
         if mode == "character" and character_desc and not is_multi_character and isinstance(plan_data, dict):
@@ -220,6 +210,12 @@ class ContentAgent(BaseAgent):
             available_characters=available_characters,
             is_multi_character=is_multi_character,
         )
+
+        # A script that is too long cannot be repaired by the AI, because its words must not change.
+        if any(err.startswith("Your script is too long") for err in errors):
+            return AgentResult(status="failed", error="; ".join(
+                err for err in errors if err.startswith("Your script is too long")
+            ))
 
         # 5. Handle repair / retry if validation failed
         if errors:
@@ -260,17 +256,7 @@ class ContentAgent(BaseAgent):
                     except Exception:
                         repaired_data = None
 
-                # In script mode, code splits long scenes on repaired data as well
-                if mode == "script" and isinstance(repaired_data, dict) and isinstance(repaired_data.get("scenes"), list):
-                    repaired_data["scenes"] = split_long_script_scenes(repaired_data["scenes"])
-                    if repaired_data["scenes"]:
-                        repaired_data["hook"] = repaired_data["scenes"][0].get("narration", repaired_data.get("hook", ""))
-
-                # Code computes duration_hint_s on repaired data as well
-                if isinstance(repaired_data, dict) and isinstance(repaired_data.get("scenes"), list):
-                    for s in repaired_data["scenes"]:
-                        if isinstance(s, dict):
-                            s["duration_hint_s"] = compute_scene_duration(s.get("narration", ""))
+                repaired_data = autofix_plan(repaired_data, mode)
 
                 # Guarantee legacy single-character description on repaired data as well
                 if mode == "character" and character_desc and not is_multi_character and isinstance(repaired_data, dict):
@@ -287,7 +273,7 @@ class ContentAgent(BaseAgent):
                 if repair_errors:
                     return AgentResult(
                         status="failed",
-                        error=f"Validation failed after repair attempt: {'; '.join(repair_errors)}",
+                        error=f"The AI could not write a usable plan. {'; '.join(repair_errors)}",
                     )
                 plan_data = repaired_data
             except Exception as e:
